@@ -43,6 +43,21 @@ jobs:
           new = 'elif sys.platform.startswith(("linux", "freebsd", "android")):'
           assert old in text, "patch target missing"
           path.write_text(text.replace(old, new))
+
+          # Android's loader does not search $ORIGIN for dependencies, so load them first
+          marker = "    # Try to load the shared library, handling potential errors\n"
+          preload = (
+              "    for _dep in (\"ggml-base\", \"ggml-cpu\", \"ggml\"):\n"
+              "        _dep_path = base_path / f\"lib{_dep}.so\"\n"
+              "        if _dep_path.exists() and _dep_path not in lib_paths:\n"
+              "            try:\n"
+              "                ctypes.CDLL(str(_dep_path))\n"
+              "            except OSError:\n"
+              "                pass\n\n"
+          )
+          text = path.read_text()
+          assert text.count(marker) == 1, "preload target missing"
+          path.write_text(text.replace(marker, preload + marker))
           print("patched", path)
           PY
           python patch_llama.py llama_cpp_python-0.3.38
@@ -61,7 +76,7 @@ jobs:
             -DLLAVA_BUILD=${{ inputs.multimodal && 'ON' || 'OFF' }} \
             -DLLAMA_OPENSSL=OFF -DGGML_OPENMP=OFF -DGGML_NATIVE=OFF \
             -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-z,max-page-size=16384"
-          cmake --build build --parallel
+          cmake --build build -j"$(nproc)"
           cmake --install build --strip
           ls -l llama_cpp/lib
 
