@@ -1,10 +1,10 @@
-name: Build GNU Wget2 for Pydroid3
+lname: Build GNU Wget2 for Pydroid3
 
 on:
   workflow_dispatch:
 
 permissions:
-  contents: write   # to publish the wheel as a release
+  contents: write
 
 env:
   API: "28"
@@ -28,9 +28,11 @@ jobs:
           echo "Using NDK $NDK"
           export ANDROID_NDK_ROOT="$NDK"
           export PATH="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH"
+
           git clone --depth 1 --branch openssl-3.5.9 https://github.com/openssl/openssl
           cd openssl
-          ./Configure android-arm64 -D__ANDROID_API__=$API no-shared no-tests no-apps --prefix="$PREFIX" --openssldir="$PREFIX/ssl"
+          ./Configure android-arm64 -D__ANDROID_API__=$API no-shared no-tests no-apps \
+            --prefix="$PREFIX" --openssldir="$PREFIX/ssl"
           make -j"$(nproc)" build_libs
           make install_dev
           find "$PREFIX" -name 'libssl.a' -o -name 'openssl.pc'
@@ -38,50 +40,97 @@ jobs:
       - name: Build nghttp2 for Android
         run: |
           NDK="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_ROOT}"
+
           git clone --depth 1 --branch v1.70.0 https://github.com/nghttp2/nghttp2
           cmake -S nghttp2 -B nghttp2/build -G Ninja \
             -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
-            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-$API \
-            -DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
-            -DENABLE_LIB_ONLY=ON -DENABLE_STATIC_LIB=ON -DENABLE_SHARED_LIB=OFF \
-            -DENABLE_DOC=OFF -DBUILD_TESTING=OFF -DCMAKE_INSTALL_PREFIX="$PREFIX"
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-$API \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -DENABLE_LIB_ONLY=ON \
+            -DENABLE_STATIC_LIB=OFF \
+            -DENABLE_SHARED_LIB=ON \
+            -DENABLE_DOC=OFF \
+            -DBUILD_TESTING=OFF \
+            -DCMAKE_INSTALL_PREFIX="$PREFIX"
           cmake --build nghttp2/build --parallel
           cmake --install nghttp2/build
-          find "$PREFIX" -name 'libnghttp2.*'
+
+          test -n "$(find "$PREFIX" -name 'libnghttp2.so*' -print -quit)"
 
       - name: Build GNU Wget2
         run: |
           NDK="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_ROOT}"
           TC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+
           for BASE in https://ftp.gnu.org/gnu/wget https://mirrors.kernel.org/gnu/wget; do
-            curl -fSL --retry 5 --retry-all-errors -o wget2.tar.lz "$BASE/wget2-2.3.0.tar.lz" && break
+            curl -fSL --retry 5 --retry-all-errors \
+              -o wget2.tar.lz "$BASE/wget2-2.3.0.tar.lz" && break
           done
-          echo "becf0a06fcfb7760be88db4b29048b31cb7c789e33dc571475071144b0f2caf4  wget2.tar.lz" | sha256sum -c
+
+          echo "becf0a06fcfb7760be88db4b29048b31cb7c789e33dc571475071144b0f2caf4  wget2.tar.lz" |
+            sha256sum -c
           lzip -dc wget2.tar.lz | tar x
           cd wget2-2.3.0
-          export CC="$TC/aarch64-linux-android$API-clang" AR="$TC/llvm-ar" RANLIB="$TC/llvm-ranlib" STRIP="$TC/llvm-strip"
+
+          export CC="$TC/aarch64-linux-android$API-clang"
+          export AR="$TC/llvm-ar"
+          export RANLIB="$TC/llvm-ranlib"
+          export STRIP="$TC/llvm-strip"
           export PKG_CONFIG_LIBDIR="$PREFIX/lib/pkgconfig:$PREFIX/lib64/pkgconfig"
           unset PKG_CONFIG_PATH
+          export PKG_CONFIG="pkg-config"
           export CFLAGS="-O2 -fPIE -DNO_INLINE_GETPASS=1 -I$PREFIX/include"
           export LDFLAGS="-pie -L$PREFIX/lib -L$PREFIX/lib64 -Wl,-z,max-page-size=16384"
+
           ./configure --host=aarch64-linux-android --prefix="$PWD/_out" \
-            --with-ssl=openssl --enable-static --disable-shared --disable-doc --disable-nls \
-            --without-gpgme --without-libidn2 --without-libidn --without-libpsl \
-            --without-brotlidec --without-zstd --without-lzma --without-bzip2 \
-            --without-libpcre2 --without-lzip ac_cv_header_spawn_h=yes ac_cv_func_posix_spawn=yes ac_cv_func_posix_spawnp=yes
+            --with-ssl=openssl \
+            --enable-static \
+            --disable-shared \
+            --disable-doc \
+            --disable-nls \
+            --without-gpgme \
+            --without-libidn2 \
+            --without-libidn \
+            --without-libpsl \
+            --without-brotlidec \
+            --without-zstd \
+            --without-lzma \
+            --without-bzip2 \
+            --without-libpcre2 \
+            --without-lzip \
+            ac_cv_header_spawn_h=yes \
+            ac_cv_func_posix_spawn=yes \
+            ac_cv_func_posix_spawnp=yes
+
           make -j"$(nproc)"
           make install-strip
+
           file _out/bin/wget2
           readelf -d _out/bin/wget2 | grep NEEDED
-          if readelf -d _out/bin/wget2 | grep NEEDED | grep -v -E 'lib(c|m|dl|z|log|android)\.so'; then
-            echo "Unexpected shared library dependency"; exit 1
+
+          if readelf -d _out/bin/wget2 |
+             grep NEEDED |
+             grep -v -E 'lib(c|m|dl|z|log|android|nghttp2)\.so'; then
+            echo "Unexpected shared library dependency"
+            exit 1
           fi
 
       - name: Assemble the wheel
         run: |
-          mkdir -p pkg/gnuwget2/bin wheelhouse
+          mkdir -p pkg/gnuwget2/bin pkg/gnuwget2/lib wheelhouse
+
           cp wget2-2.3.0/_out/bin/wget2 pkg/gnuwget2/bin/wget2
+
+          while IFS= read -r -d '' library; do
+            cp -L "$library" pkg/gnuwget2/lib/
+          done < <(find "$PREFIX" -name 'libnghttp2.so*' -print0)
+
+          test -n "$(find pkg/gnuwget2/lib -name 'libnghttp2.so*' -print -quit)"
+
           cp wget2-2.3.0/COPYING pkg/gnuwget2/COPYING
+
           cat > pkg/gnuwget2/__init__.py <<'PY'
           """GNU Wget2 for Android arm64 (Pydroid 3)."""
           import os
@@ -90,9 +139,18 @@ jobs:
           import tempfile
 
           __version__ = "2.3.0"
-          _BIN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bin", "wget2")
-          _CA_DIRS = ("/apex/com.android.conscrypt/cacerts", "/system/etc/security/cacerts")
-          _CA_OPTIONS = ("--ca-directory", "--ca-certificate", "--no-check-certificate")
+          _BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+          _LIB_DIR = os.path.join(_BASE_DIR, "lib")
+          _BIN = os.path.join(_BASE_DIR, "bin", "wget2")
+          _CA_DIRS = (
+              "/apex/com.android.consconscrypt/cacerts",
+              "/system/etc/security/cacerts",
+          )
+          _CA_OPTIONS = (
+              "--ca-directory",
+              "--ca-certificate",
+              "--no-check-certificate",
+          )
 
 
           def path():
@@ -114,8 +172,8 @@ jobs:
 
 
           def command(args):
-              args = [str(a) for a in args]
-              if not any(a.startswith(_CA_OPTIONS) for a in args):
+              args = [str(arg) for arg in args]
+              if not any(arg.startswith(_CA_OPTIONS) for arg in args):
                   for folder in _CA_DIRS:
                       if os.path.isdir(folder):
                           args.insert(0, "--ca-directory=" + folder)
@@ -130,61 +188,114 @@ jobs:
 
 
           def run(args, **kwargs):
-              """Run wget2 with the given arguments; returns subprocess.CompletedProcess."""
+              """Run wget2 with the installed shared libraries."""
               env = dict(kwargs.pop("env", None) or os.environ)
-              data = _data_dir()
-              for name in ("XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME"):
-                  env.setdefault(name, data)
+
+              old_library_path = env.get("LD_LIBRARY_PATH")
+              if old_library_path:
+                  env["LD_LIBRARY_PATH"] = (
+                      _LIB_DIR + os.pathsep + old_library_path
+                  )
+              else:
+                  env["LD_LIBRARY_PATH"] = _LIB_DIR
+
+              env.setdefault("XDG_DATA_HOME",
+                             os.path.join(_data_dir(), ".gnuwget2"))
+              env.setdefault("XDG_CONFIG_HOME",
+                             os.path.join(_data_dir(), ".gnuwget2"))
+
               cmd = command(args)
               try:
                   return subprocess.run(cmd, env=env, **kwargs)
               except PermissionError:
-                  # Some Android versions refuse to exec files from app storage; the loader can still run them.
-                  return subprocess.run(["/system/bin/linker64"] + cmd, env=env, **kwargs)
+                  # Some Android versions refuse to execute files from app storage.
+                  return subprocess.run(
+                      ["system/bin/linker64", cmd[0], *cmd[1:]],
+                      env=env,
+                      **kwargs,
+                  )
           PY
+
           cat > pkg/gnuwget2/__main__.py <<'PY'
           import sys
-
           from . import run
 
           sys.exit(run(sys.argv[1:]).returncode)
           PY
+
           cat > make_wheel.py <<'PY'
-          import base64, hashlib, pathlib, zipfile
+          import base64
+          import hashlib
+          import pathlib
+          import zipfile
 
           version = "2.3.0"
           dist = "gnuwget2-%s.dist-info" % version
           files = {}
-          for p in sorted(pathlib.Path("pkg/gnuwget2").rglob("*")):
-              if p.is_file() and "__pycache__" not in p.parts:
-                  files[p.relative_to("pkg").as_posix()] = p.read_bytes()
-          meta = (
-              "Metadata-Version: 2.1\nName: gnuwget2\nVersion: %s\n"
+
+          for path in sorted(pathlib.Path("pkg/gnuwget2").rglob("*")):
+              if path.is_file() and "__pycache__" not in path.parts:
+                  files[path.relative_to("pkg").as_posix()] = path.read_bytes()
+
+          metadata = (
+              "Metadata-Version: 2.1\n"
+              "Name: gnuwget2\n"
+              "Version: %s\n"
               "Summary: GNU Wget2 command-line downloader built for Android arm64\n"
-              "License: GPL-3.0-or-later\nRequires-Python: >=3.8\n" % version
+              "License: GPL-3.0-or-later\n"
+              "Requires-Python: >=3.8\n" % version
           )
-          files[dist + "/METADATA"] = meta.encode()
-          files[dist + "/WHEEL"] = b"Wheel-Version: 1.0\nGenerator: manual\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
+
+          files[dist + "/METADATA"] = metadata.encode()
+          files[dist + "/WHEEL"] = (
+              "Wheel-Version: 1.0\n"
+              "Generator: manual\n"
+              "Root-Is-Purelib: true\n"
+              "Tag: py3-none-any\n"
+          ).encode()
+
           record = "".join(
-              "%s,sha256=%s,%d\n" % (n, base64.urlsafe_b64encode(hashlib.sha256(d).digest()).decode().rstrip("="), len(d))
-              for n, d in files.items()
-          ) + dist + "/RECORD,,\n"
+              "%s,sha256=%s,%d\n" % (
+                  name,
+                  base64.urlsafe_b64encode(
+                      hashlib.sha256(content).digest()
+                  ).decode().rstrip("="),
+                  len(content),
+              )
+              for name, content in files.items()
+          )
+          record += dist + "/RECORD,,\n"
           files[dist + "/RECORD"] = record.encode()
-          target = pathlib.Path("wheelhouse") / ("gnuwget2-%s-py3-none-any.whl" % version)
-          with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as z:
-              for name, data in files.items():
+
+          target = pathlib.Path("wheelhouse") / (
+              "gnuwget2-%s-py3-none-any.whl" % version
+          )
+
+          with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as archive:
+              for name, content in files.items():
                   info = zipfile.ZipInfo(name)
                   info.compress_type = zipfile.ZIP_DEFLATED
-                  info.external_attr = (0o755 if name.endswith("/wget2") else 0o644) << 16
-                  z.writestr(info, data)
+                  info.external_attr = (
+                      0o755 if name.endswith("/wget2") or name.startswith(
+                          "gnuwget2/lib/libnghttp2"
+                      )
+                      else 0o644
+                  ) << 16
+                  archive.writestr(info, content)
+
           print(target, target.stat().st_size, "bytes")
           PY
+
           python make_wheel.py
 
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "wget2-${{ github.run_number }}-${{ github.run_attempt }}" wheelhouse/*.whl \
-            --repo "${{ github.repository }}" --title "GNU Wget2 2.3.0 for Pydroid3" \
-            --notes "Android arm64, API 28+, OpenSSL + HTTP/2" --latest=false
+          gh release create \
+            "wget2-${{ github.run_number }}-${{ github.run_attempt }}" \
+            wheelhouse/*.whl \
+            --repo "${{ github.repository }}" \
+            --title "GNU Wget2 2.3.0 for Pydroid3" \
+            --notes "Android arm64, API 28+, OpenSSL + HTTP/2" \
+            --latest=false
