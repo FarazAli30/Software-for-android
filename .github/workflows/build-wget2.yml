@@ -1,4 +1,4 @@
-lname: Build GNU Wget2 for Pydroid3
+name: Build GNU Wget2 for Pydroid3
 
 on:
   workflow_dispatch:
@@ -110,12 +110,17 @@ jobs:
           file _out/bin/wget2
           readelf -d _out/bin/wget2 | grep NEEDED
 
-          if readelf -d _out/bin/wget2 |
-             grep NEEDED |
-             grep -v -E 'lib(c|m|dl|z|log|android|nghttp2)\.so'; then
-            echo "Unexpected shared library dependency"
-            exit 1
-          fi
+          while IFS= read -r dependency; do
+            case "$dependency" in
+              libc.so|libm.so|libdl.so|libz.so|liblog.so|libandroid.so|libnghttp2.so)
+                ;;
+              *)
+                echo "Unexpected shared library dependency: $dependency"
+                exit 1
+                ;;
+            esac
+          done < <(readelf -d _out/bin/wget2 |
+                   sed -n 's/.*Shared library: \[\(.*\)\]/\1/p')
 
       - name: Assemble the wheel
         run: |
@@ -143,7 +148,7 @@ jobs:
           _LIB_DIR = os.path.join(_BASE_DIR, "lib")
           _BIN = os.path.join(_BASE_DIR, "bin", "wget2")
           _CA_DIRS = (
-              "/apex/com.android.consconscrypt/cacerts",
+              "/apex/com.android.conscrypt/cacerts",
               "/system/etc/security/cacerts",
           )
           _CA_OPTIONS = (
@@ -210,7 +215,7 @@ jobs:
               except PermissionError:
                   # Some Android versions refuse to execute files from app storage.
                   return subprocess.run(
-                      ["system/bin/linker64", cmd[0], *cmd[1:]],
+                      ["/system/bin/linker64", *cmd],
                       env=env,
                       **kwargs,
                   )
