@@ -124,19 +124,19 @@ jobs:
 
       - name: Assemble the wheel
         run: |
-          mkdir -p pkg/gnuwget2/bin pkg/gnuwget2/lib wheelhouse
+          mkdir -p pkg/wget2/bin pkg/wget2/lib wheelhouse
 
-          cp wget2-2.3.0/_out/bin/wget2 pkg/gnuwget2/bin/wget2
+          cp wget2-2.3.0/_out/bin/wget2 pkg/wget2/bin/wget2
 
           while IFS= read -r -d '' library; do
-            cp -L "$library" pkg/gnuwget2/lib/
+            cp -L "$library" pkg/wget2/lib/
           done < <(find "$PREFIX" -name 'libnghttp2.so*' -print0)
 
-          test -n "$(find pkg/gnuwget2/lib -name 'libnghttp2.so*' -print -quit)"
+          test -n "$(find pkg/wget2/lib -name 'libnghttp2.so*' -print -quit)"
 
-          cp wget2-2.3.0/COPYING pkg/gnuwget2/COPYING
+          cp wget2-2.3.0/COPYING pkg/wget2/COPYING
 
-          cat > pkg/gnuwget2/__init__.py <<'PY'
+          cat > pkg/wget2/__init__.py <<'PY'
           """GNU Wget2 for Android arm64 (Pydroid 3)."""
           import os
           import subprocess
@@ -166,7 +166,7 @@ jobs:
 
           def _data_dir():
               for base in (os.path.expanduser("~"), tempfile.gettempdir()):
-                  folder = os.path.join(base, ".gnuwget2")
+                  folder = os.path.join(base, ".wget2")
                   try:
                       os.makedirs(folder, exist_ok=True)
                       if os.access(folder, os.W_OK):
@@ -205,9 +205,9 @@ jobs:
                   env["LD_LIBRARY_PATH"] = _LIB_DIR
 
               env.setdefault("XDG_DATA_HOME",
-                             os.path.join(_data_dir(), ".gnuwget2"))
+                             os.path.join(_data_dir(), ".wget2"))
               env.setdefault("XDG_CONFIG_HOME",
-                             os.path.join(_data_dir(), ".gnuwget2"))
+                             os.path.join(_data_dir(), ".wget2"))
 
               cmd = command(args)
               try:
@@ -219,14 +219,25 @@ jobs:
                       env=env,
                       **kwargs,
                   )
+
+
+          def main():
+              """Run wget2 as an installed shell command."""
+              return run(sys.argv[1:]).returncode
           PY
 
-          cat > pkg/gnuwget2/__main__.py <<'PY'
+          cat > pkg/wget2/__main__.py <<'PY'
           import sys
-          from . import run
+          from . import main
 
-          sys.exit(run(sys.argv[1:]).returncode)
+          sys.exit(main())
           PY
+
+          mkdir -p pkg/wget2-2.3.0.dist-info
+          cat > pkg/wget2-2.3.0.dist-info/entry_points.txt <<'EOF'
+          [console_scripts]
+          wget2 = wget2:main
+          EOF
 
           cat > make_wheel.py <<'PY'
           import base64
@@ -235,16 +246,16 @@ jobs:
           import zipfile
 
           version = "2.3.0"
-          dist = "gnuwget2-%s.dist-info" % version
+          dist = "wget2-%s.dist-info" % version
           files = {}
 
-          for path in sorted(pathlib.Path("pkg/gnuwget2").rglob("*")):
+          for path in sorted(pathlib.Path("pkg/wget2").rglob("*")):
               if path.is_file() and "__pycache__" not in path.parts:
                   files[path.relative_to("pkg").as_posix()] = path.read_bytes()
 
           metadata = (
               "Metadata-Version: 2.1\n"
-              "Name: gnuwget2\n"
+              "Name: wget2\n"
               "Version: %s\n"
               "Summary: GNU Wget2 command-line downloader built for Android arm64\n"
               "License: GPL-3.0-or-later\n"
@@ -258,6 +269,10 @@ jobs:
               "Root-Is-Purelib: true\n"
               "Tag: py3-none-any\n"
           ).encode()
+
+          files[dist + "/entry_points.txt"] = pathlib.Path(
+              "pkg/wget2-2.3.0.dist-info/entry_points.txt"
+          ).read_bytes()
 
           record = "".join(
               "%s,sha256=%s,%d\n" % (
@@ -273,7 +288,7 @@ jobs:
           files[dist + "/RECORD"] = record.encode()
 
           target = pathlib.Path("wheelhouse") / (
-              "gnuwget2-%s-py3-none-any.whl" % version
+              "wget2-%s-py3-none-any.whl" % version
           )
 
           with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as archive:
@@ -282,7 +297,7 @@ jobs:
                   info.compress_type = zipfile.ZIP_DEFLATED
                   info.external_attr = (
                       0o755 if name.endswith("/wget2") or name.startswith(
-                          "gnuwget2/lib/libnghttp2"
+                          "wget2/lib/libnghttp2"
                       )
                       else 0o644
                   ) << 16
