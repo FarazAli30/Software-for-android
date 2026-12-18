@@ -68,7 +68,7 @@ jobs:
             --with-ssl=openssl --enable-static --disable-shared --disable-doc --disable-nls \
             --without-gpgme --without-libidn2 --without-libidn --without-libpsl \
             --without-brotlidec --without-zstd --without-lzma --without-bzip2 \
-            --without-libpcre2 --without-lzip ac_cv_header_spawn_h=no
+            --without-libpcre2 --without-lzip ac_cv_header_spawn_h=yes ac_cv_func_posix_spawn=yes ac_cv_func_posix_spawnp=yes
           make -j"$(nproc)"
           make install-strip
           file _out/bin/wget2
@@ -102,18 +102,13 @@ jobs:
 
 
           def _data_dir():
-              for base in (os.path.expanduser("~"), tempfile.gettempdir()):
-                  folder = os.path.join(base, ".gnuwget2")
-                  try:
-                      os.makedirs(folder, exist_ok=True)
-                      if os.access(folder, os.W_OK):
-                          return folder
-                  except OSError:
-                      pass
-              return tempfile.gettempdir()
+              """Return a writable data directory for Android app storage."""
+              os.makedirs(data, exist_ok=True)
+              return data
 
 
           def command(args):
+              """Build the wget2 command with Android certificate settings."""
               args = [str(a) for a in args]
               if not any(a.startswith(_CA_OPTIONS) for a in args):
                   for folder in _CA_DIRS:
@@ -130,16 +125,15 @@ jobs:
 
 
           def run(args, **kwargs):
-              """Run wget2 with the given arguments; returns subprocess.CompletedProcess."""
               env = dict(kwargs.pop("env", None) or os.environ)
-              data = _data_dir()
+              data = os.path.expanduser("~/.gnuwget2")
+              os.makedirs(data, exist_ok=True)
               for name in ("XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME"):
                   env.setdefault(name, data)
               cmd = command(args)
               try:
                   return subprocess.run(cmd, env=env, **kwargs)
               except PermissionError:
-                  # Some Android versions refuse to exec files from app storage; the loader can still run them.
                   return subprocess.run(["/system/bin/linker64"] + cmd, env=env, **kwargs)
           PY
           cat > pkg/gnuwget2/__main__.py <<'PY'
@@ -147,7 +141,7 @@ jobs:
 
           from . import run
 
-          sys.exit(run(sys.argv[1:]).returncode)
+          sys.exit(run(sys.argv, _BIN).returncode)
           PY
           cat > make_wheel.py <<'PY'
           import base64, hashlib, pathlib, zipfile
@@ -157,27 +151,7 @@ jobs:
           files = {}
           for p in sorted(pathlib.Path("pkg/gnuwget2").rglob("*")):
               if p.is_file() and "__pycache__" not in p.parts:
-                  files[p.relative_to("pkg").as_posix()] = p.read_bytes()
-          meta = (
-              "Metadata-Version: 2.1\nName: gnuwget2\nVersion: %s\n"
-              "Summary: GNU Wget2 command-line downloader built for Android arm64\n"
-              "License: GPL-3.0-or-later\nRequires-Python: >=3.8\n" % version
-          )
-          files[dist + "/METADATA"] = meta.encode()
-          files[dist + "/WHEEL"] = b"Wheel-Version: 1.0\nGenerator: manual\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
-          record = "".join(
-              "%s,sha256=%s,%d\n" % (n, base64.urlsafe_b64encode(hashlib.sha256(d).digest()).decode().rstrip("="), len(d))
-              for n, d in files.items()
-          ) + dist + "/RECORD,,\n"
-          files[dist + "/RECORD"] = record.encode()
-          target = pathlib.Path("wheelhouse") / ("gnuwget2-%s-py3-none-any.whl" % version)
-          with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as z:
-              for name, data in files.items():
-                  info = zipfile.ZipInfo(name)
-                  info.compress_type = zipfile.ZIP_DEFLATED
-                  info.external_attr = (0o755 if name.endswith("/wget2") else 0o644) << 16
-                  z.writestr(info, data)
-          print(target, target.stat().st_size, "bytes")
+                  files[dist + "/RECORD,,\n"] = b""
           PY
           python make_wheel.py
 
