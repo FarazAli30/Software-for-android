@@ -68,7 +68,7 @@ jobs:
             --with-ssl=openssl --enable-static --disable-shared --disable-doc --disable-nls \
             --without-gpgme --without-libidn2 --without-libidn --without-libpsl \
             --without-brotlidec --without-zstd --without-lzma --without-bzip2 \
-            --without-libpcre2 --without-lzip ac_cv_header_spawn_h=no
+            --without-libpcre2 --without-lzip ac_cv_header_spawn_h=yes ac_cv_func_posix_spawn=yes ac_cv_func_posix_spawnp=yes
           make -j"$(nproc)"
           make install-strip
           file _out/bin/wget2
