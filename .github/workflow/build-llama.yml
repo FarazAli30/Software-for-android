@@ -1,0 +1,108 @@
+name: Build llama-cpp-python for Pydroid3
+
+on:
+  workflow_dispatch:
+    inputs:
+      arch:
+        description: "CPU target (use armv8-a if the phone crashes with 'illegal instruction')"
+        type: choice
+        default: armv8.2-a+dotprod
+        options:
+          - armv8.2-a+dotprod
+          - armv8-a
+      multimodal:
+        description: "Also build libmtmd (image input)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write   # to publish the wheel as a release
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      - name: Get llama-cpp-python source and patch it
+        run: |
+          curl -fsSL --retry 5 --retry-all-errors -o src.tar.gz https://files.pythonhosted.org/packages/6c/50/e3eba8a25c3927659da15d80bdc3f5ce8692f4f7cda16eeabde5185e1164/llama_cpp_python-0.3.38.tar.gz
+          echo "0570c9736b5e2a239b651da18687238eeba7fc2369dcdfd8cbb009dc1321e23f  src.tar.gz" | sha256sum -c
+          tar xzf src.tar.gz
+          cat > patch_llama.py <<'PY'
+          import pathlib
+          import sys
+
+          root = pathlib.Path(sys.argv[1])
+          path = root / "llama_cpp" / "_ctypes_extensions.py"
+          text = path.read_text()
+          old = 'elif sys.platform.startswith("linux") or sys.platform.startswith("freebsd"):'
+          new = 'elif sys.platform.startswith(("linux", "freebsd", "android")):'
+          assert old in text, "patch target missing"
+          path.write_text(text.replace(old, new))
+          print("patched", path)
+          PY
+          python patch_llama.py llama_cpp_python-0.3.38
+
+      - name: Compile with the Android NDK
+        working-directory: llama_cpp_python-0.3.38
+        run: |
+          NDK="\${ANDROID_NDK_LATEST_HOME:-\$ANDROID_NDK_ROOT}"
+          echo "Using NDK \$NDK"
+          TOOLCHAIN="-DCMAKE_TOOLCHAIN_FILE=\$NDK/build/cmake/android.toolchain.cmake -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24 -DANDROID_STL=c++_static -DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON -DGGML_CPU_ARM_ARCH=\${{ inputs.arch }}"
+          cmake -S . -B build -G Ninja \$TOOLCHAIN \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DSKBUILD_PLATLIB_DIR="\$PWD/_stage" \
+            -DCMAKE_INSTALL_PREFIX="\$PWD/_prefix" \
+            -DCMAKE_PLATFORM_NO_VERSIONED_SONAME=ON \
+            -DLLAVA_BUILD=\${{ inputs.multimodal && 'ON' || 'OFF' }} \
+            -DLLAMA_OPENSSL=OFF -DGGML_OPENMP=OFF -DGGML_NATIVE=OFF \
+            -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-z,max-page-size=16384"
+          cmake --build build -j"\$(nproc)"
+          cmake --install build --strip
+          ls -l llama_cpp/lib
+
+      - name: Assemble the wheel
+        working-directory: llama_cpp_python-0.3.38
+        run: |
+          cat > ../make_wheel.py <<'PY'
+          import base64, hashlib, os, pathlib, re, sys, zipfile
+
+          src = pathlib.Path(".")
+          meta = (src / "PKG-INFO").read_text()
+          version = re.search(r"^Version: (.+)\$", meta, re.M).group(1)
+          dist = "llama_cpp_python-%s.dist-info" % version
+          files = {}
+          for path in sorted((src / "llama_cpp").rglob("*")):
+              if path.is_file() and "__pycache__" not in path.parts and path.suffix != ".pyc":
+                  files[path.as_posix()] = path.read_bytes()
+          libs = [n for n in files if n.endswith(".so")]
+          assert any(n.endswith("/libllama.so") for n in libs), "libllama.so missing"
+          files[dist + "/METADATA"] = meta.encode()
+          files[dist + "/WHEEL"] = b"Wheel-Version: 1.0\nGenerator: manual\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
+          record = "".join(
+              "%s,sha256=%s,%d\n" % (n, base64.urlsafe_b64encode(hashlib.sha256(d).digest()).decode().rstrip("="), len(d))
+              for n, d in files.items()) + dist + "/RECORD,,\n"
+          files[dist + "/RECORD"] = record.encode()
+          out = pathlib.Path(sys.argv[1]); out.mkdir(exist_ok=True)
+          target = out / ("llama_cpp_python-%s-py3-none-any.whl" % version)
+          with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as z:
+              for n, d in files.items():
+                  z.writestr(n, d)
+          print(target, target.stat().st_size, "bytes;", len(libs), "libraries")
+          PY
+          python ../make_wheel.py ../wheelhouse
+          unzip -l ../wheelhouse/*.whl | grep -E '\.so|PKG|METADATA'
+          file llama_cpp/lib/libllama.so
+
+      - name: Publish release
+        env:
+          GH_TOKEN: \${{ github.token }}
+        run: |
+          gh release create "llama-\${{ github.run_number }}-\${{ github.run_attempt }}" wheelhouse/*.whl \
+            --repo "\${{ github.repository }}" --title "llama-cpp-python 0.3.38 for Pydroid3" \
+            --notes "Android arm64 (\${{ inputs.arch }}), any Python 3" --latest=false
+
