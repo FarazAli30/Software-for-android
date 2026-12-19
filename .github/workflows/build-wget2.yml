@@ -138,6 +138,7 @@ jobs:
 
           cat > pkg/wget2/__init__.py <<'PY'
           """GNU Wget2 for Android arm64 (Pydroid 3)."""
+          import importlib
           import os
           import subprocess
           import sys
@@ -176,19 +177,45 @@ jobs:
               return tempfile.gettempdir()
 
 
+          def _ca_bundle():
+              """Return a PEM file with CA certificates, or None.
+
+              A single file works with any OpenSSL build, unlike Android's hashed folder."""
+              for name in ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"):
+                  value = os.environ.get(name)
+                  if value and os.path.isfile(value):
+                      return value
+              for module in ("certifi", "pip._vendor.certifi"):
+                  try:
+                      found = importlib.import_module(module).where()
+                      if os.path.isfile(found):
+                          return found
+                  except Exception:
+                      pass
+              pieces = []
+              for folder in _CA_DIRS:
+                  if os.path.isdir(folder):
+                      for name in sorted(os.listdir(folder)):
+                          try:
+                              with open(os.path.join(folder, name), "rb") as handle:
+                                  pieces.append(handle.read())
+                          except OSError:
+                              pass
+                      break
+              if pieces:
+                  target = os.path.join(_data_dir(), "android-ca-bundle.pem")
+                  with open(target, "wb") as handle:
+                      handle.write(b"\n".join(pieces))
+                  return target
+              return None
+
+
           def command(args):
               args = [str(arg) for arg in args]
               if not any(arg.startswith(_CA_OPTIONS) for arg in args):
-                  for folder in _CA_DIRS:
-                      if os.path.isdir(folder):
-                          args.insert(0, "--ca-directory=" + folder)
-                          break
-                  else:
-                      try:
-                          import certifi
-                          args.insert(0, "--ca-certificate=" + certifi.where())
-                      except ImportError:
-                          pass
+                  bundle = _ca_bundle()
+                  if bundle:
+                      args.insert(0, "--ca-certificate=" + bundle)
               return [path()] + args
 
 
