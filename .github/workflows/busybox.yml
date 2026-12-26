@@ -5,56 +5,77 @@ permissions:
   contents: write
 jobs:
   build:
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
-      - name: Compile
+      - name: Fetch
         run: |
-          f=busybox-1.38.0.tar.bz2
-          curl -fsSL --retry 3 -O https://busybox.net/downloads/$f || curl -fsSL --retry 3 -O https://sources.buildroot.net/busybox/$f
-          mkdir busybox && tar xf $f -C busybox --strip-components=1
-          cat > c.sh <<'E'
-          set -e
-          apk add -q build-base linux-headers perl
-          cd /w/busybox
-          make defconfig >/dev/null
-          for o in STATIC FEATURE_SH_STANDALONE FEATURE_PREFER_APPLETS; do sed -i "s/.*CONFIG_$o[ =].*/CONFIG_$o=y/" .config; done
-          for o in TC SHA1_HWACCEL SHA256_HWACCEL; do sed -i "s/^CONFIG_$o=y/# CONFIG_$o is not set/" .config; done
-          yes "" | make oldconfig >/dev/null
-          make -j$(nproc) LDFLAGS=-Wl,-z,max-page-size=16384
-          perl -pi -e 's|/etc/resolv\.conf\0|/proc/self/fd/9\0\0|g' busybox
-          echo nameserver 8.8.8.8 > /tmp/r
-          ./busybox wget -qO/dev/null http://example.com 9</tmp/r
+          cat > get.py <<'E'
+          import urllib.request as u,re,hashlib,subprocess,os
+          base="https://packages.termux.dev/apt/termux-main"
+          db={}
+          for s in u.urlopen(base+"/dists/stable/main/binary-aarch64/Packages").read().decode().split("\n\n"):
+              p=dict(re.findall(r"^([\w-]+): (.*)$",s,re.M))
+              if p:db[p["Package"]]=p
+          q,seen=["busybox"],set()
+          while q:
+              n=q.pop()
+              if n in seen or n not in db:continue
+              seen.add(n);p=db[n]
+              b=u.urlopen(base+"/"+p["Filename"]).read()
+              assert hashlib.sha256(b).hexdigest()==p["SHA256"],n
+              open("p.deb","wb").write(b)
+              subprocess.run(["dpkg-deb","-x","p.deb","root"],check=True)
+              q+=[x.split("|")[0].split("(")[0].strip() for x in p.get("Depends","").split(",")]
+          open(os.environ["GITHUB_ENV"],"a").write("V="+db["busybox"]["Version"].split("-")[0]+"\n")
           E
-          docker run --rm -v "$PWD:/w" alpine:3.22 sh /w/c.sh
+          python get.py
       - name: Wheel
         run: |
-          mkdir -p pkg/busybox_full && cd pkg
-          cp ../busybox/busybox busybox_full/busybox.bin
-          printf 'nameserver 8.8.8.8\nnameserver 1.1.1.1\n' > busybox_full/resolv.conf
+          set -e
+          R=$PWD/root/data/data/com.termux/files/usr
+          M=$PWD/pkg/busybox_full
+          mkdir -p $M/bin $M/lib
+          cp -L $R/bin/busybox $M/bin/
+          q=($M/bin/busybox)
+          while [ ${#q[@]} -gt 0 ]; do
+            f=${q[0]}; q=("${q[@]:1}")
+            for n in $(readelf -d $f | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p'); do
+              if [ -e $R/lib/$n ] && [ ! -e $M/lib/$n ]; then cp -L $R/lib/$n $M/lib/; q+=($M/lib/$n); fi
+            done
+          done
+          perl -pi -e 's|/data/data/com\.termux/files/usr/bin/sh\0|"/system/bin/sh".("\0" x (length($&)-14))|ge' $M/bin/busybox $M/lib/*
+          cd pkg
           cat > busybox_full/__init__.py <<'E'
           import os,sys,subprocess
           D=os.path.dirname(os.path.abspath(__file__))
-          B=D+"/busybox.bin"
-          def run(*a,**k):
+          B=D+"/bin/busybox"
+          A=os.path.expanduser("~/.bb")
+          def env():
               os.chmod(B,0o755)
-              f=os.open(D+"/resolv.conf",os.O_RDONLY)
-              if f!=9:
-                  os.dup2(f,9)
-                  os.close(f)
-              try:return subprocess.run(["busybox",*map(str,a)],executable=B,pass_fds=(9,),**k)
-              finally:os.close(9)
-          def main():
-              try:return run(*(sys.argv[1:] or ["sh"])).returncode
-              except PermissionError:sys.exit("Android blocks executing files from app storage")
+              e=dict(os.environ)
+              e["LD_LIBRARY_PATH"]=":".join(filter(None,(D+"/lib",e.get("LD_LIBRARY_PATH"))))
+              os.makedirs(A,exist_ok=True)
+              for n in subprocess.check_output([B,"--list"],env=e,text=True).split():
+                  p=os.path.join(A,n)
+                  if os.path.islink(p):
+                      if os.readlink(p)==B:continue
+                      os.remove(p)
+                  os.symlink(B,p)
+              e["PATH"]=A+":"+e.get("PATH","/system/bin")
+              e.setdefault("TMPDIR",os.path.expanduser("~"))
+              return e
+          def run(*a,**k):return subprocess.run(["busybox",*map(str,a)],executable=B,env=env(),**k)
+          def main():return run(*(sys.argv[1:] or ["ash"])).returncode
           E
           printf 'import sys\nfrom . import main\nsys.exit(main())\n' > busybox_full/__main__.py
           cat > setup.py <<'E'
+          import os
           from setuptools import setup
-          setup(name="busybox-pydroid",version="1.38.0",packages=["busybox_full"],package_data={"busybox_full":["busybox.bin","resolv.conf"]},zip_safe=False,entry_points={"console_scripts":["bb=busybox_full:main"]})
+          setup(name="busybox-pydroid",version=os.environ["V"]+".post1",packages=["busybox_full"],package_data={"busybox_full":["bin/*","lib/*"]},zip_safe=False,entry_points={"console_scripts":["bb=busybox_full:main"]})
           E
           pip install -q build
           python -m build -w
@@ -65,4 +86,4 @@ jobs:
       - name: Release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "busybox-1.38.0-${{ github.run_number }}-${{ github.run_attempt }}" pkg/dist/*.whl -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" -t "BusyBox 1.38.0 for Pydroid3" -n "Android arm64, static. GPLv2, source https://busybox.net/downloads/busybox-1.38.0.tar.bz2" --latest=false
+        run: gh release create "busybox-$V-${{ github.run_number }}-${{ github.run_attempt }}" pkg/dist/*.whl -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" -t "BusyBox $V for Pydroid3" -n "Android arm64 build from Termux (GPLv2). Source and patches https://github.com/termux/termux-packages/tree/master/packages/busybox" --latest=false
