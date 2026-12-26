@@ -1,0 +1,68 @@
+name: BusyBox Pydroid wheel
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: Compile
+        run: |
+          f=busybox-1.38.0.tar.bz2
+          curl -fsSL --retry 3 -O https://busybox.net/downloads/$f || curl -fsSL --retry 3 -O https://sources.buildroot.net/busybox/$f
+          mkdir busybox && tar xf $f -C busybox --strip-components=1
+          cat > c.sh <<'E'
+          set -e
+          apk add -q build-base linux-headers perl
+          cd /w/busybox
+          make defconfig >/dev/null
+          for o in STATIC FEATURE_SH_STANDALONE FEATURE_PREFER_APPLETS; do sed -i "s/.*CONFIG_$o[ =].*/CONFIG_$o=y/" .config; done
+          for o in TC SHA1_HWACCEL SHA256_HWACCEL; do sed -i "s/^CONFIG_$o=y/# CONFIG_$o is not set/" .config; done
+          yes "" | make oldconfig >/dev/null
+          make -j$(nproc) LDFLAGS=-Wl,-z,max-page-size=16384
+          perl -pi -e 's|/etc/resolv\.conf\0|/proc/self/fd/9\0\0|g' busybox
+          echo nameserver 8.8.8.8 > /tmp/r
+          ./busybox wget -qO/dev/null http://example.com 9</tmp/r
+          E
+          docker run --rm -v "$PWD:/w" alpine:3.22 sh /w/c.sh
+      - name: Wheel
+        run: |
+          mkdir -p pkg/busybox_full && cd pkg
+          cp ../busybox/busybox busybox_full/busybox.bin
+          printf 'nameserver 8.8.8.8\nnameserver 1.1.1.1\n' > busybox_full/resolv.conf
+          cat > busybox_full/__init__.py <<'E'
+          import os,sys,subprocess
+          D=os.path.dirname(os.path.abspath(__file__))
+          B=D+"/busybox.bin"
+          def run(*a,**k):
+              os.chmod(B,0o755)
+              f=os.open(D+"/resolv.conf",os.O_RDONLY)
+              if f!=9:
+                  os.dup2(f,9)
+                  os.close(f)
+              try:return subprocess.run(["busybox",*map(str,a)],executable=B,pass_fds=(9,),**k)
+              finally:os.close(9)
+          def main():
+              try:return run(*(sys.argv[1:] or ["sh"])).returncode
+              except PermissionError:sys.exit("Android blocks executing files from app storage")
+          E
+          printf 'import sys\nfrom . import main\nsys.exit(main())\n' > busybox_full/__main__.py
+          cat > setup.py <<'E'
+          from setuptools import setup
+          setup(name="busybox-pydroid",version="1.38.0",packages=["busybox_full"],package_data={"busybox_full":["busybox.bin","resolv.conf"]},zip_safe=False,entry_points={"console_scripts":["bb=busybox_full:main"]})
+          E
+          pip install -q build
+          python -m build -w
+      - uses: actions/upload-artifact@v4
+        with:
+          name: busybox-pydroid-arm64
+          path: pkg/dist/*.whl
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "busybox-1.38.0-${{ github.run_number }}-${{ github.run_attempt }}" pkg/dist/*.whl -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" -t "BusyBox 1.38.0 for Pydroid3" -n "Android arm64, static. GPLv2, source https://busybox.net/downloads/busybox-1.38.0.tar.bz2" --latest=false
