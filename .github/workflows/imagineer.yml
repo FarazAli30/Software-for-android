@@ -3,7 +3,6 @@ on:
   workflow_dispatch:
 permissions:
   contents: write
-
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -12,36 +11,33 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
-
       - name: Setup Rust and NDK
         run: |
           rustup target add aarch64-linux-android
-          NDK_BIN="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          TC=$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin
           mkdir -p ~/.cargo
           cat > ~/.cargo/config.toml <<EOF
           [target.aarch64-linux-android]
-          ar = "$NDK_BIN/llvm-ar"
-          linker = "$NDK_BIN/aarch64-linux-android28-clang"
+          ar = "$TC/llvm-ar"
+          linker = "$TC/aarch64-linux-android28-clang"
           rustflags = ["-C", "link-arg=-Wl,-z,max-page-size=16384"]
           EOF
-
-      - name: Clone and patch Imagineer as cdylib
+      - name: Clone and patch Imagineer
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          git clone --depth 1 https://github.com repo
+          gh repo clone foresterre/imagineer repo -- --depth 1
           cd repo
-
           V=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
           echo "V=$V" >> "$GITHUB_ENV"
-
-          cat >> Cargo.toml <<'EOF'
+          cat >> Cargo.toml <<'E'
 
           [lib]
           name = "imagineer"
           path = "src/pydroid_lib.rs"
           crate-type = ["cdylib"]
-          EOF
-
-          cat > src/pydroid_lib.rs <<'EOF'
+          E
+          cat > src/pydroid_lib.rs <<'E'
           use std::ffi::{c_char, c_int, CStr};
 
           #[path = "main.rs"]
@@ -52,19 +48,15 @@ jobs:
               let args: Vec<String> = (0..argc as isize)
                   .map(|i| CStr::from_ptr(*argv.offset(i)).to_string_lossy().into_owned())
                   .collect();
-
               std::env::set_var("IG_PYDROID_ARGS", args.join("\x1f"));
               app::main();
               0
           }
-          EOF
-
-          python3 - <<'PY'
+          E
+          python - <<'PY'
           with open("src/main.rs", "r") as f:
               code = f.read()
-
           code = code.replace("fn main()", "pub fn main()", 1)
-
           helper = '''
           fn get_args() -> Vec<std::ffi::OsString> {
               if let Ok(raw) = std::env::var("IG_PYDROID_ARGS") {
@@ -81,75 +73,40 @@ jobs:
           with open("src/main.rs", "w") as f:
               f.write(code)
           PY
-
-      - name: Build Android shared library
+      - name: Build
         run: |
+          set -e
+          TC=$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin
+          pip install -q build
           cd repo
           cargo build --release --target aarch64-linux-android --features imageproc-ops
-
-      - name: Package Python Wheel
-        run: |
-          pip install -q build
+          cd ..
           M=$PWD/pkg/imagineer
-          mkdir -p "$M/lib"
-
-          cp repo/target/aarch64-linux-android/release/libimagineer.so "$M/lib/"
-          $ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip "$M/lib/libimagineer.so"
-
-          cat > "$M/__init__.py" <<'E'
-          import ctypes, os, sys, subprocess
-
-          D = os.path.dirname(os.path.abspath(__file__))
-
+          mkdir -p $M/lib
+          cp repo/target/aarch64-linux-android/release/libimagineer.so $M/lib/
+          $TC/llvm-strip $M/lib/libimagineer.so
+          cd $GITHUB_WORKSPACE/pkg
+          cat > $M/__init__.py <<'E'
+          import ctypes,os,sys,subprocess
+          D=os.path.dirname(os.path.abspath(__file__))
           def main(a=None):
-              args = ["ig", *(sys.argv[1:] if a is None else a)]
-              argv_bytes = [os.fsencode(x) for x in args]
-              c_argv = (ctypes.c_char_p * (len(argv_bytes) + 1))(*argv_bytes, None)
-              lib = ctypes.CDLL(os.path.join(D, "lib", "libimagineer.so"))
-              return lib.ig_main(len(argv_bytes), c_argv)
-
-          def ig(*a):
-              return main(list(a))
-
-          def run(*a, **k):
-              return subprocess.run([sys.executable, "-m", "imagineer", *map(str, a)], **k)
+              v=[os.fsencode(x) for x in ["ig",*(sys.argv[1:] if a is None else a)]]
+              return ctypes.CDLL(D+"/lib/libimagineer.so").ig_main(len(v),(ctypes.c_char_p*(len(v)+1))(*v,None))
+          def ig(*a):return main(list(a))
+          def run(*a,**k):return subprocess.run([sys.executable,"-m","imagineer",*map(str,a)],**k)
           E
-
-          printf 'import sys\nfrom . import main\nsys.exit(main())\n' > "$M/__main__.py"
-
-          cat > pkg/setup.py <<'E'
+          printf 'import sys\nfrom . import main\nsys.exit(main())\n' > $M/__main__.py
+          cat > setup.py <<'E'
           import os
           from setuptools import setup
-
-          setup(
-              name="imagineer",
-              version=os.environ["V"],
-              packages=["imagineer"],
-              package_data={"imagineer": ["lib/*"]},
-              zip_safe=False,
-              entry_points={
-                  "console_scripts": [
-                      "ig=imagineer:main",
-                  ]
-              },
-          )
+          setup(name="imagineer",version=os.environ["V"],packages=["imagineer"],package_data={"imagineer":["lib/*"]},zip_safe=False,entry_points={"console_scripts":["ig=imagineer:main"]})
           E
-
-          cd pkg
           python -m build -w
-
       - uses: actions/upload-artifact@v4
         with:
           name: imagineer-arm64
           path: pkg/dist/*.whl
-
       - name: Release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release create "imagineer-$V-${{ github.run_number }}-${{ github.run_attempt }}" pkg/dist/*.whl \
-            -R "$GITHUB_REPOSITORY" \
-            --target "$GITHUB_SHA" \
-            -t "Imagineer $V for Pydroid3" \
-            -n "Android arm64, API 28+, any Python 3. Built from foresterre/imagineer." \
-            --latest=false
+        run: gh release create "imagineer-$V-${{ github.run_number }}-${{ github.run_attempt }}" pkg/dist/*.whl -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" -t "Imagineer $V for Pydroid3" -n "Android arm64, API 28+, any Python 3. Built from foresterre/imagineer." --latest=false
