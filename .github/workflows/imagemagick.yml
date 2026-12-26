@@ -1,82 +1,110 @@
 name: ImageMagick Pydroid wheel
 on:
   workflow_dispatch:
-    inputs:
-      version:
-        default: 7.1.2-36
 permissions:
   contents: write
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 30
     steps:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.13"
-      - run: sudo apt-get update && sudo apt-get install -y ninja-build pkg-config
+      - name: Fetch Termux libraries
+        run: |
+          cat > get.py <<'E'
+          import urllib.request as u,re,hashlib,subprocess,os
+          db={}
+          for base,d in (("https://packages.termux.dev/apt/termux-x11","x11"),("https://packages.termux.dev/apt/termux-main","stable")):
+              for s in u.urlopen(f"{base}/dists/{d}/main/binary-aarch64/Packages").read().decode().split("\n\n"):
+                  p=dict(re.findall(r"^([\w-]+): (.*)$",s,re.M))
+                  if p:db[p["Package"]]=(base,p)
+          q,seen=["imagemagick","ghostscript"],set()
+          while q:
+              n=q.pop()
+              if n in seen or n not in db:continue
+              seen.add(n);base,p=db[n]
+              b=u.urlopen(f"{base}/{p['Filename']}").read()
+              assert hashlib.sha256(b).hexdigest()==p["SHA256"],n
+              open("p.deb","wb").write(b)
+              subprocess.run(["dpkg-deb","-x","p.deb","root"],check=True)
+              q+=[x.split("|")[0].split("(")[0].strip() for x in p.get("Depends","").split(",")]
+          open(os.environ["GITHUB_ENV"],"a").write("V="+db["imagemagick"][1]["Version"].split("-")[0]+"\n")
+          E
+          python get.py
       - name: Build
-        env:
-          V: ${{ inputs.version }}
         run: |
           set -e
-          N=$ANDROID_NDK_LATEST_HOME
-          TC=$N/toolchains/llvm/prebuilt/linux-x86_64/bin
-          P=$PWD/prefix
-          export CC=$TC/aarch64-linux-android28-clang CXX=$TC/aarch64-linux-android28-clang++ AR=$TC/llvm-ar RANLIB=$TC/llvm-ranlib STRIP=$TC/llvm-strip NM=$TC/llvm-nm
-          export PKG_CONFIG_LIBDIR=$P/lib/pkgconfig
-          mkdir -p $P/lib/pkgconfig
-          printf 'Name: zlib\nDescription: zlib\nVersion: 1.3\nLibs: -lz\n' > $P/lib/pkgconfig/zlib.pc
-          g(){ git clone -q --depth 1 -b $2 https://$1 $3; }
-          b(){ cmake -S $1 -B $1/b -GNinja -DCMAKE_TOOLCHAIN_FILE=$N/build/cmake/android.toolchain.cmake -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-28 -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=$P -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_FIND_ROOT_PATH=$P -DCMAKE_PREFIX_PATH=$P -DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DBUILD_SHARED_LIBS=OFF -DCMAKE_POLICY_VERSION_MINIMUM=3.5 "${@:2}"; cmake --build $1/b; cmake --install $1/b; }
-          g github.com/pnggroup/libpng v1.6.50 png
-          b png -DPNG_SHARED=OFF -DPNG_TESTS=OFF -DPNG_TOOLS=OFF
-          g github.com/libjpeg-turbo/libjpeg-turbo 3.1.1 jpeg
-          b jpeg -DENABLE_SHARED=OFF -DWITH_TURBOJPEG=OFF
-          g github.com/webmproject/libwebp v1.6.0 webp
-          b webp -DWEBP_BUILD_{ANIM_UTILS,CWEBP,DWEBP,GIF2WEBP,IMG2WEBP,VWEBP,WEBPINFO,WEBPMUX,EXTRAS}=OFF
-          g gitlab.com/libtiff/libtiff.git v4.7.0 tiff
-          b tiff -Dtiff-{tools,tests,docs,contrib}=OFF -D{jbig,lzma,zstd,webp,lerc,libdeflate}=OFF -Dcxx=OFF
-          g github.com/freetype/freetype VER-2-13-3 ft
-          b ft -DFT_DISABLE_{HARFBUZZ,BZIP2,BROTLI}=ON
-          g github.com/ImageMagick/ImageMagick $V im
-          cd im
-          ./configure --host=aarch64-linux-android --prefix=$P --enable-static --disable-shared --disable-openmp --disable-docs --without-{modules,x,perl,magick-plus-plus,xml,lcms,bzlib,lzma,zstd,zip,fontconfig,heic,djvu,jbig,openjp2,openexr,pango,raw,lqr,jxl,fftw} CFLAGS="-O2 -fPIC" CPPFLAGS=-I$P/include LDFLAGS=-L$P/lib LIBS="-lsharpyuv -lm"
-          for d in PNG JPEG WEBP TIFF FREETYPE ZLIB; do grep -q "define MAGICKCORE_${d}_DELEGATE" MagickCore/magick-baseconfig.h || { echo missing $d; exit 1; }; done
-          make -j$(nproc)
-          make install
-          mkdir -p ../pkg/imagemagick/cfg
-          $CC -shared -fPIC -O2 -Dmain=magick_main utilities/magick.c -I. $(pkg-config --cflags MagickWand) -o ../pkg/imagemagick/imagemagick.so -L$P/lib -Wl,--whole-archive $P/lib/libMagickWand*.a $P/lib/libMagickCore*.a -Wl,--no-whole-archive $(pkg-config --static --libs MagickWand) -lsharpyuv -lz -lm -llog -Wl,-z,max-page-size=16384 -Wl,--no-undefined
-          cd ../pkg
-          $STRIP imagemagick/imagemagick.so
-          $NM -D imagemagick/imagemagick.so | grep -w magick_main
-          X=$($TC/llvm-readelf -d imagemagick/imagemagick.so | sed -n 's/.*Shared library: \[\(.*\)\]/\1/p' | grep -vxE 'lib(c|m|dl|z|log)\.so' || true)
-          [ -z "$X" ] || { echo "Unexpected: $X"; exit 1; }
-          find $P/etc $P/share -path '*ImageMagick*' -name '*.xml' -exec cp {} imagemagick/cfg/ \;
+          R=$PWD/root/data/data/com.termux/files/usr
+          TC=$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin
+          pip install -q build patchelf
+          git clone -q --depth 1 -b $(echo $V | sed 's/\.\([0-9]*\)$/-\1/') https://github.com/ImageMagick/ImageMagick im
+          M=$PWD/pkg/imagemagick
+          mkdir -p $M/lib $M/cfg $M/gs
+          $TC/aarch64-linux-android28-clang -shared -fPIC -O2 -Dmain=magick_main im/utilities/magick.c -Iim -I$R/include/ImageMagick-7 $(grep '^Cflags' $R/lib/pkgconfig/MagickCore.pc | grep -o -- '-DMAGICKCORE[^ ]*') $R/lib/libMagickWand-7*.so $R/lib/libMagickCore-7*.so -o $M/lib/imagemagick.so -Wl,--allow-shlib-undefined -Wl,-z,max-page-size=16384
+          needed(){ $TC/llvm-readelf -d "$1" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p'; }
+          q=($M/lib/imagemagick.so)
+          while [ ${#q[@]} -gt 0 ]; do
+            f=${q[0]}; q=("${q[@]:1}")
+            for n in $(needed $f); do
+              if [ -e $R/lib/$n ]; then
+                [ -e $M/lib/$n ] || { cp -L $R/lib/$n $M/lib/; q+=($M/lib/$n); }
+              else
+                echo $n | grep -qxE 'lib(c|m|dl|log|z|android|mediandk|nativewindow|jnigraphics|EGL|GLESv2|OpenSLES|aaudio)\.so' || { echo missing $n; exit 1; }
+              fi
+            done
+          done
+          for d in heif rsvg raw openjp2 jxl OpenEXR lcms2 gs webp tiff jpeg png freetype; do ls $M/lib | grep -qi "^lib$d" || { echo missing $d; exit 1; }; done
+          cd $M/lib
+          L=$(ls | grep -v '^imagemagick.so$')
+          for f in *; do
+            a=(); for n in $(needed $f); do [ -e "$n" ] || [ -e "im_$n" ] && a+=(--replace-needed $n im_$n); done
+            [ $f = imagemagick.so ] || a+=(--set-soname im_$f)
+            [ ${#a[@]} = 0 ] || patchelf "${a[@]}" $f
+          done
+          for f in $L; do mv $f im_$f; done
+          cd $GITHUB_WORKSPACE/pkg
+          cp $R/etc/ImageMagick-7/*.xml $M/cfg/
+          cp -n $R/share/ImageMagick-7/*.xml $M/cfg/ || true
+          sed -i 's#/data/data/com.termux/files/usr/bin/##g' $M/cfg/delegates.xml
+          cp -rL $R/share/ghostscript/. $M/gs/ || true
+          test -n "$(find $M/gs -name gs_init.ps)"
           F=/system/fonts/Roboto-Regular.ttf
-          echo "<typemap><type name=\"Helvetica\" family=\"Helvetica\" glyphs=\"$F\"/><type name=\"Roboto\" family=\"Roboto\" glyphs=\"$F\"/></typemap>" > imagemagick/cfg/type.xml
-          cat > imagemagick/__init__.py <<'E'
+          echo "<typemap><type name=\"Helvetica\" family=\"Helvetica\" glyphs=\"$F\"/><type name=\"Roboto\" family=\"Roboto\" glyphs=\"$F\"/></typemap>" > $M/cfg/type.xml
+          echo '<fontconfig><dir>/system/fonts</dir><cachedir prefix="xdg">fontconfig</cachedir></fontconfig>' > $M/cfg/fonts.conf
+          cat > $M/__init__.py <<'E'
           import ctypes,os,sys,tempfile,subprocess
           from functools import partial
+          from glob import glob
           D=os.path.dirname(os.path.abspath(__file__))
+          def _load():
+              q=glob(D+"/lib/im_*")
+              while q:
+                  r=[]
+                  for f in q:
+                      try:ctypes.CDLL(f,ctypes.RTLD_GLOBAL)
+                      except OSError as e:r.append(f);err=e
+                  if len(r)==len(q):raise err
+                  q=r
           def main(n="magick",a=None):
-              os.environ.setdefault("MAGICK_CONFIGURE_PATH",D+"/cfg")
-              os.environ.setdefault("MAGICK_TEMPORARY_PATH",tempfile.gettempdir())
+              g=[os.path.dirname(f) for f in glob(D+"/gs/**/gs_init.ps",recursive=True)]
+              for k,v in (("MAGICK_CONFIGURE_PATH",D+"/cfg"),("MAGICK_TEMPORARY_PATH",tempfile.gettempdir()),("FONTCONFIG_FILE",D+"/cfg/fonts.conf"),("GS_LIB",":".join(g+[D+"/gs/lib",D+"/gs/Resource/Font",D+"/gs/fonts"])),("GS_FONTPATH","/system/fonts")):os.environ.setdefault(k,v)
+              _load()
               v=[os.fsencode(x) for x in [n,*(sys.argv[1:] if a is None else a)]]
-              r=ctypes.CDLL(D+"/imagemagick.so").magick_main(len(v),(ctypes.c_char_p*(len(v)+1))(*v,None))
+              r=ctypes.CDLL(D+"/lib/imagemagick.so").magick_main(len(v),(ctypes.c_char_p*(len(v)+1))(*v,None))
               ctypes.CDLL(None).fflush(None)
               return r
           def run(*a,**k):return subprocess.run([sys.executable,"-m","imagemagick",*map(str,a)],**k)
           for c in ("magick","convert","identify","mogrify","composite","montage","compare","stream","conjure"):globals()[c]=partial(main,c)
           E
-          printf 'import sys\nfrom . import main\nsys.exit(main())\n' > imagemagick/__main__.py
+          printf 'import sys\nfrom . import main\nsys.exit(main())\n' > $M/__main__.py
           cat > setup.py <<'E'
           import os
           from setuptools import setup
           C="magick convert identify mogrify composite montage compare stream conjure".split()
-          setup(name="imagemagick-pydroid",version=os.environ["V"].replace("-",".post"),packages=["imagemagick"],package_data={"imagemagick":["*.so","cfg/*"]},zip_safe=False,entry_points={"console_scripts":[f"{c}=imagemagick:{c}" for c in C]})
+          setup(name="imagemagick-pydroid",version=os.environ["V"],packages=["imagemagick"],package_data={"imagemagick":["lib/*","cfg/*","gs/**/*"]},zip_safe=False,entry_points={"console_scripts":[f"{c}=imagemagick:{c}" for c in C]})
           E
-          pip install -q build
           python -m build -w
       - uses: actions/upload-artifact@v4
         with:
@@ -85,5 +113,4 @@ jobs:
       - name: Release
         env:
           GH_TOKEN: ${{ github.token }}
-          V: ${{ inputs.version }}
-        run: gh release create "imagemagick-$V-${{ github.run_number }}-${{ github.run_attempt }}" pkg/dist/*.whl -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" -t "ImageMagick $V for Pydroid3" -n "Android arm64, API 28+, any Python 3" --latest=false
+        run: gh release create "imagemagick-$V-${{ github.run_number }}-${{ github.run_attempt }}" pkg/dist/*.whl -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" -t "ImageMagick $V for Pydroid3" -n "Android arm64, API 28+, any Python 3. Binaries from Termux packages (includes AGPL Ghostscript and GPL x265)." --latest=false
