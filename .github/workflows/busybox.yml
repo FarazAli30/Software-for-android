@@ -93,19 +93,20 @@ jobs:
           int main(int c,char**v){
               char*h=getenv("HOME"),*o=getenv("PATH"),e[8192];
               int new=0;
-              snprintf(d,sizeof d,"%s/.bbx",h?h:".");
+              if(!h||!strncmp(h,"/storage",8)||!strncmp(h,"/sdcard",7))h="/data/data/ru.iiec.pydroid3/app_HOME";
+              snprintf(d,sizeof d,"%s/.bbx",h);
               mkdir(d,0700);
               for(int i=0;i<sizeof t/sizeof*t;i++)new+=put(t[i].n,t[i].s,t[i].e-t[i].s);
               setenv("LD_LIBRARY_PATH",d,1);
               snprintf(e,sizeof e,"%s:%s",d,o?o:"/system/bin");
               setenv("PATH",e,1);
               setenv("SHELL",P("bash"),1);
-              setenv("TMPDIR",h?h:".",0);
+              setenv("TMPDIR",h,0);
               if(new){if(!fork()){execl(P("busybox"),"busybox","--install","-s",d,(char*)0);_exit(1);}wait(0);}
               if(c==1)execl(P("bash"),"bash","--rcfile",P("bashrc"),"-i",(char*)0);
               else if(!strcmp(v[1],"bash"))execv(P("bash"),v+1);
               else{int sh=!strcmp(v[1],"-c");v[0]=sh?"bash":"busybox";execv(P(v[0]),v);}
-              perror("exec");
+              perror(d);
               return 126;
           }
           E
