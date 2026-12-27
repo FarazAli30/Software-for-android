@@ -71,6 +71,59 @@ jobs:
           done
           perl -pi -e 's|/data/data/com\.termux/files/usr/bin/sh\0|"/system/bin/sh".("\0" x (length($&)-14))|ge' a/*
           printf "PS1='\\\\w \\\\$ '\n[ -f ~/.bashrc ] && . ~/.bashrc\n" > a/bashrc
+          cat > x.c <<'E'
+          #define _GNU_SOURCE
+          #include <errno.h>
+          #include <fcntl.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <unistd.h>
+          #include <sys/syscall.h>
+          #define LD "/system/bin/linker64"
+          extern char**environ;
+          int execve(const char*p,char*const a[],char*const e[]){
+              char f[4096],h[256]={0},c[2048];
+              if(*p=='/')snprintf(f,sizeof f,"%s",p);
+              else{if(!getcwd(c,sizeof c))return -1;snprintf(f,sizeof f,"%s/%s",c,p);}
+              int n=0,k=0,fd;
+              while(a[n])n++;
+              char*b=getenv("BBX");
+              if(b&&n&&!strcmp(p,"/proc/self/exe")){
+                  char*w[n+3];w[0]=LD;w[1]=b;
+                  for(int i=0;i<=n;i++)w[i+2]=a[i];
+                  return syscall(SYS_execve,LD,w,e);
+              }
+              if(!strcmp(f,LD)||!strncmp(f,"/system/",8)||!strncmp(f,"/apex/",6)||!strncmp(f,"/vendor/",8)||(fd=open(f,O_RDONLY|O_CLOEXEC))<0)return syscall(SYS_execve,p,a,e);
+              ssize_t r=read(fd,h,255);close(fd);
+              char*v[n+4];
+              if(r>3&&!memcmp(h,"\177ELF",4)){v[k++]=LD;v[k++]=f;}
+              else if(h[0]=='#'&&h[1]=='!'){
+                  h[strcspn(h,"\n")]=0;
+                  char*s,*in=strtok_r(h+2," \t",&s),*g=strtok_r(0,"",&s);
+                  if(!in){errno=ENOEXEC;return -1;}
+                  if(!strcmp(in,"/bin/sh"))in="/system/bin/sh";
+                  v[k++]=in;if(g)v[k++]=g;v[k++]=(char*)p;
+              }else return syscall(SYS_execve,p,a,e);
+              for(int i=1;i<n;i++)v[k++]=a[i];
+              v[k]=0;
+              return v[0][0]=='/'&&!strcmp(v[0],LD)?syscall(SYS_execve,LD,v,e):execve(v[0],v,e);
+          }
+          int execv(const char*p,char*const a[]){return execve(p,a,environ);}
+          int execvpe(const char*p,char*const a[],char*const e[]){
+              if(strchr(p,'/'))return execve(p,a,e);
+              char*o=getenv("PATH"),f[4096];
+              for(const char*s=o?o:"/system/bin";;){
+                  int l=strcspn(s,":");
+                  snprintf(f,sizeof f,"%.*s/%s",l,l?s:".",p);
+                  if(!access(f,X_OK))return execve(f,a,e);
+                  if(!s[l])break;
+                  s+=l+1;
+              }
+              errno=ENOENT;return -1;
+          }
+          int execvp(const char*p,char*const a[]){return execvpe(p,a,environ);}
+          E
           cat > m.c <<'E'
           #include <stdio.h>
           #include <stdlib.h>
@@ -79,8 +132,9 @@ jobs:
           #include <sys/stat.h>
           #include <sys/wait.h>
           #include "t.h"
+          #define LD "/system/bin/linker64"
           static char d[4096];
-          static char*P(const char*n){static char p[4][4200];static int i;i=(i+1)%4;snprintf(p[i],4200,"%s/%s",d,n);return p[i];}
+          static char*P(const char*n){static char p[8][4200];static int i;i=(i+1)%8;snprintf(p[i],4200,"%s/%s",d,n);return p[i];}
           static int put(const char*n,const char*s,size_t l){
               char*p=P(n),x[4300];
               FILE*f=fopen(p,"r");
@@ -90,9 +144,18 @@ jobs:
               if(!f||fwrite(s,1,l,f)!=l||fclose(f)||chmod(x,0700)||rename(x,p)){perror(p);exit(1);}
               return 1;
           }
+          static void links(void){
+              int q[2];char n[256];
+              if(pipe(q))return;
+              if(!fork()){dup2(q[1],1);close(q[0]);execl(LD,LD,P("busybox"),"--list",(char*)0);_exit(1);}
+              close(q[1]);
+              FILE*f=fdopen(q[0],"r");
+              while(fgets(n,sizeof n,f)){n[strcspn(n,"\n")]=0;symlink(P("busybox"),P(n));}
+              fclose(f);wait(0);
+          }
           int main(int c,char**v){
               char*h=getenv("HOME"),*o=getenv("PATH"),e[8192];
-              int new=0;
+              int new=0,k=0;
               if(!h||!strncmp(h,"/storage",8)||!strncmp(h,"/sdcard",7))h="/data/data/ru.iiec.pydroid3/app_HOME";
               snprintf(d,sizeof d,"%s/.bbx",h);
               mkdir(d,0700);
@@ -102,14 +165,26 @@ jobs:
               setenv("PATH",e,1);
               setenv("SHELL",P("bash"),1);
               setenv("TMPDIR",h,0);
-              if(new){if(!fork()){execl(P("busybox"),"busybox","--install","-s",d,(char*)0);_exit(1);}wait(0);}
-              if(c==1)execl(P("bash"),"bash","--rcfile",P("bashrc"),"-i",(char*)0);
-              else if(!strcmp(v[1],"bash"))execv(P("bash"),v+1);
-              else{int sh=!strcmp(v[1],"-c");v[0]=sh?"bash":"busybox";execv(P(v[0]),v);}
+              if(new||access(P("ls"),F_OK))links();
+              setenv("LD_PRELOAD",P("libx.so"),1);
+              setenv("BBX",P("busybox"),1);
+              char*a[c+6];
+              a[k++]=LD;
+              if(c==1){a[k++]=P("bash");a[k++]="--rcfile";a[k++]=P("bashrc");a[k++]="-i";}
+              else{
+                  int i=1;
+                  if(!strcmp(v[1],"bash")){a[k++]=P("bash");i=2;}
+                  else a[k++]=P(!strcmp(v[1],"-c")?"bash":"busybox");
+                  while(i<c)a[k++]=v[i++];
+              }
+              a[k]=0;
+              execv(LD,a);
               perror(d);
               return 126;
           }
           E
+          TC=$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin
+          $TC/aarch64-linux-android28-clang -O2 -shared -fPIC -s -Wl,-z,max-page-size=16384 x.c -o a/libx.so
           i=0; T=
           : > t.h
           for f in a/*; do
@@ -117,7 +192,6 @@ jobs:
             T+="{\"${f#a/}\",s$i,e$i},"; i=$((i+1))
           done
           echo "static const struct{const char*n,*s,*e;}t[]={$T};" >> t.h
-          TC=$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin
           $TC/aarch64-linux-android28-clang -O2 -fPIE -pie -s -Wl,-z,max-page-size=16384 m.c -o busybox
       - uses: actions/upload-artifact@v4
         with:
