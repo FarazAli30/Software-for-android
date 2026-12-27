@@ -19,12 +19,12 @@ jobs:
           f bash/bash-5.3.tar.gz
           export CC=$TC/aarch64-linux-android28-clang AR=$TC/llvm-ar RANLIB=$TC/llvm-ranlib STRIP=$TC/llvm-strip
           cd ncurses-6.5
-          ./configure --host=aarch64-linux-android --prefix=$P --with-build-cc=gcc --without-{shared,debug,ada,cxx,cxx-binding,progs,tests,manpages} --disable-{widec,database,db-install,stripping} --with-fallbacks=xterm-256color,xterm,linux,vt100,screen --with-tic-path=/usr/bin/tic --with-infocmp-path=/usr/bin/infocmp
+          ./configure --host=aarch64-linux-android --prefix=$P --with-build-cc="gcc -std=gnu17" --without-{shared,debug,ada,cxx,cxx-binding,progs,tests,manpages} --disable-{widec,database,db-install,stripping} --with-fallbacks=xterm-256color,xterm,linux,vt100,screen --with-tic-path=/usr/bin/tic --with-infocmp-path=/usr/bin/infocmp
           make -j$(nproc) libs
           make install.libs install.includes
           cd ../bash-5.3
           for i in $(seq -f %03g 1 99); do curl -fsL $G/bash/bash-5.3-patches/bash53-$i -o ../p || break; patch -p0 < ../p; done
-          ./configure --host=aarch64-linux-android --without-bash-malloc --disable-nls --with-curses CC_FOR_BUILD=gcc CFLAGS="-O2 -fPIE -Wno-implicit-function-declaration -Wno-implicit-int -Wno-int-conversion" CPPFLAGS=-I$P/include LDFLAGS="-L$P/lib -pie -Wl,-z,max-page-size=16384" bash_cv_job_control_missing=present bash_cv_sys_named_pipes=present bash_cv_func_sigsetjmp=present bash_cv_getcwd_malloc=yes bash_cv_dev_fd=whacky bash_cv_unusable_rtsigs=no ac_cv_func_mbsnrtowcs=no
+          ./configure --host=aarch64-linux-android --without-bash-malloc --disable-nls --with-curses CC_FOR_BUILD="gcc -std=gnu17" CFLAGS="-std=gnu17 -O2 -fPIE -Wno-implicit-function-declaration -Wno-implicit-int -Wno-int-conversion" CPPFLAGS=-I$P/include LDFLAGS="-L$P/lib -pie -Wl,-z,max-page-size=16384" bash_cv_job_control_missing=present bash_cv_sys_named_pipes=present bash_cv_func_sigsetjmp=present bash_cv_getcwd_malloc=yes bash_cv_dev_fd=whacky bash_cv_unusable_rtsigs=no ac_cv_func_mbsnrtowcs=no
           make -j$(nproc)
           $STRIP bash
           X=$($TC/llvm-readelf -d bash | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' | grep -vxE 'lib(c|dl|m)\.so' || true)
