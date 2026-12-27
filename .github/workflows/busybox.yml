@@ -178,12 +178,13 @@ jobs:
               char*a[c+6];
               a[k++]=LD;
               int sh=!strcmp(s,"sh")||!strcmp(s,"bash");
-              if(c==1&&(sh||!strncmp(s,"busybox",7))){a[k++]=P("bash");a[k++]="--rcfile";a[k++]=P("bashrc");a[k++]="-i";}
-              else if(sh||strncmp(s,"busybox",7)){a[k++]=P(sh?"bash":s);for(int i=1;i<c;i++)a[k++]=v[i];}
+              int ap=!sh&&strncmp(s,"busybox",7)&&!access(P(s),F_OK);
+              if(c==1&&!ap){a[k++]=P("bash");a[k++]="--rcfile";a[k++]=P("bashrc");a[k++]="-i";}
+              else if(sh||ap){a[k++]=P(sh?"bash":s);for(int i=1;i<c;i++)a[k++]=v[i];}
               else{
                   int i=1;
                   if(!strcmp(v[1],"bash")){a[k++]=P("bash");i=2;}
-                  else a[k++]=P(!strcmp(v[1],"-c")?"bash":"busybox");
+                  else a[k++]=P(!strncmp(v[1],"--list",6)||!strcmp(v[1],"--help")||(!strchr(v[1],'/')&&!access(P(v[1]),F_OK))?"busybox":"bash");
                   while(i<c)a[k++]=v[i++];
               }
               a[k]=0;
