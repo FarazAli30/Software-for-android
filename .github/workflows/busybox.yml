@@ -144,13 +144,13 @@ jobs:
               if(!f||fwrite(s,1,l,f)!=l||fclose(f)||chmod(x,0700)||rename(x,p)){perror(p);exit(1);}
               return 1;
           }
-          static void links(void){
-              int q[2];char n[256];
+          static void links(const char*to,const char*dir){
+              int q[2];char n[256],x[4400];
               if(pipe(q))return;
               if(!fork()){dup2(q[1],1);close(q[0]);execl(LD,LD,P("busybox"),"--list",(char*)0);_exit(1);}
               close(q[1]);
               FILE*f=fdopen(q[0],"r");
-              while(fgets(n,sizeof n,f)){n[strcspn(n,"\n")]=0;symlink(P("busybox"),P(n));}
+              while(fgets(n,sizeof n,f)){n[strcspn(n,"\n")]=0;snprintf(x,sizeof x,"%s/%s",dir,n);symlink(to,x);}
               fclose(f);wait(0);
           }
           int main(int c,char**v){
@@ -160,17 +160,26 @@ jobs:
               snprintf(d,sizeof d,"%s/.bbx",h);
               mkdir(d,0700);
               for(int i=0;i<sizeof t/sizeof*t;i++)new+=put(t[i].n,t[i].s,t[i].e-t[i].s);
-              setenv("LD_LIBRARY_PATH",d,1);
+              char*l=getenv("LD_LIBRARY_PATH"),m[8192];
+              snprintf(m,sizeof m,"%s%s%s",d,l&&*l?":":"",l?l:"");
+              setenv("LD_LIBRARY_PATH",m,1);
               snprintf(e,sizeof e,"%s:%s",d,o?o:"/system/bin");
               setenv("PATH",e,1);
               setenv("SHELL",P("bash"),1);
               setenv("TMPDIR",h,0);
-              if(new||access(P("ls"),F_OK))links();
+              if(new||access(P("ls"),F_OK))links(P("busybox"),d);
               setenv("LD_PRELOAD",P("libx.so"),1);
               setenv("BBX",P("busybox"),1);
+              char*z=v[0],*t0=getenv("BACKCOMPAT_TRAMPOLINE_ARGV0");
+              if(t0&&!strncmp(z,"/proc/",6))z=t0;
+              char*s=strrchr(z,'/');s=s?s+1:z;
+              if(*s=='-')s++;
+              if(c>2&&!strcmp(v[1],"--install")){char*me=realpath(v[0],0);if(!me){perror(v[0]);return 1;}links(me,v[c-1]);return 0;}
               char*a[c+6];
               a[k++]=LD;
-              if(c==1){a[k++]=P("bash");a[k++]="--rcfile";a[k++]=P("bashrc");a[k++]="-i";}
+              int sh=!strcmp(s,"sh")||!strcmp(s,"bash");
+              if(c==1&&(sh||!strncmp(s,"busybox",7))){a[k++]=P("bash");a[k++]="--rcfile";a[k++]=P("bashrc");a[k++]="-i";}
+              else if(sh||strncmp(s,"busybox",7)){a[k++]=P(sh?"bash":s);for(int i=1;i<c;i++)a[k++]=v[i];}
               else{
                   int i=1;
                   if(!strcmp(v[1],"bash")){a[k++]=P("bash");i=2;}
