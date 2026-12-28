@@ -71,7 +71,7 @@ jobs:
                   '#[cfg(not(feature = "avx512"))]\n        let str_ptr = unsafe { super::scalar::str_impl_kind_scalar(buf) };\n        #[cfg(feature = "avx512")]\n        let str_ptr = unsafe { STR_CREATE_FN(buf) };',
                   '#[cfg(any(not(feature = "avx512"), not(any(target_arch = "x86", target_arch = "x86_64"))))]\n        let str_ptr = unsafe { super::scalar::str_impl_kind_scalar(buf) };\n        #[cfg(all(feature = "avx512", any(target_arch = "x86", target_arch = "x86_64")))]\n        let str_ptr = unsafe { STR_CREATE_FN(buf) };',
               )
-              PY
+          PY
             ); fi
             (cd "src-$1" && ANDROID_API_LEVEL=24 PYO3_CROSS_LIB_DIR=$PWD/../py/prefix/lib PYO3_CROSS_PYTHON_VERSION=3.13 CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$TC/aarch64-linux-android24-clang CC_aarch64_linux_android=$TC/aarch64-linux-android24-clang AR_aarch64_linux_android=$TC/llvm-ar RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384" maturin build --release --target aarch64-linux-android -i python3.13 -o ../raw); }
           m meteorjson==3.13.0
