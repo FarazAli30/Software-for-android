@@ -19,7 +19,7 @@ jobs:
           V: ${{ inputs.version }}
         run: |
           set -e
-          pip install -q cibuildwheel==4.4.0 wheel packaging
+          pip install -q cibuildwheel==4.4.0 maturin==1.17.1 wheel packaging
           rustup default stable
           rustup target add aarch64-linux-android
           cat > sd.py <<'E'
@@ -32,9 +32,15 @@ jobs:
           E
           export CIBW_BUILD="cp313-*"
           b(){ cibuildwheel --platform android --archs arm64_v8a --output-dir raw "$(python sd.py $1)"; }
-          b meteorjson==3.13.0
+          curl -fsSL --retry 3 -o py.tgz https://maven-central.storage-download.googleapis.com/maven2/com/chaquo/python/python/3.13.15/python-3.13.15-aarch64-linux-android.tar.gz
+          echo "a51d1e153f68f1c40f612a5431e9f79870d993da795173b3d27564e42b056271  py.tgz" | sha256sum -c
+          mkdir py raw && tar xzf py.tgz -C py
+          TC=$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin
+          m(){ f=$(python sd.py $1); mkdir "src-$1"; tar xzf "$f" -C "src-$1" --strip-components=1
+            (cd "src-$1" && ANDROID_API_LEVEL=24 PYO3_CROSS_LIB_DIR=$PWD/../py/prefix/lib PYO3_CROSS_PYTHON_VERSION=3.13 CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$TC/aarch64-linux-android24-clang CC_aarch64_linux_android=$TC/aarch64-linux-android24-clang AR_aarch64_linux_android=$TC/llvm-ar RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384" maturin build --release --target aarch64-linux-android -i python3.13 -o ../raw); }
+          m meteorjson==3.13.0
           b audioop-lts==0.2.2
-          b hf-xet || echo "::warning::hf-xet build failed"
+          m hf-xet || echo "::warning::hf-xet build failed"
           mkdir out
           for w in raw/*.whl; do
             rm -rf u t && mkdir t && wheel unpack -d u "$w"
