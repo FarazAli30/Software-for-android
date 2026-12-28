@@ -6,6 +6,21 @@ on:
       version:
         description: gradio version
         default: "6.34.0"
+      pandas:
+        description: "pandas version installed in Pydroid3"
+        default: "3.0.3"
+      pydantic:
+        description: "pydantic version installed in Pydroid3"
+        default: "2.13.4"
+      numpy:
+        description: "numpy version installed in Pydroid3"
+        default: "2.4.4"
+      pillow:
+        description: "pillow version installed in Pydroid3"
+        default: "12.2.0"
+      pydantic_core:
+        description: "pydantic_core version installed in Pydroid3"
+        default: "2.46.4"
 
 permissions:
   contents: write
@@ -24,20 +39,13 @@ jobs:
           pip install -q cibuildwheel==4.4.0 wheel
           rustup default stable
           rustup target add aarch64-linux-android
-          sudo apt-get update && sudo apt-get install -y nasm ninja-build pkg-config
+          sudo apt-get update && sudo apt-get install -y ninja-build
 
-      - name: Native C libraries (zlib, libjpeg, libyaml)
+      - name: LibYAML for PyYAML
         run: |
           set -e
           NDK=$ANDROID_NDK_LATEST_HOME
           FLAGS="-G Ninja -DCMAKE_TOOLCHAIN_FILE=$NDK/build/cmake/android.toolchain.cmake -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24 -DCMAKE_INSTALL_PREFIX=$PWD/prefix -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON"
-          git clone -q --depth 1 -b v1.3.1 https://github.com/madler/zlib
-          cmake -S zlib -B zlib/b $FLAGS
-          cmake --build zlib/b && cmake --install zlib/b
-          rm -f prefix/lib/libz.so*
-          git clone -q --depth 1 -b 3.1.0 https://github.com/libjpeg-turbo/libjpeg-turbo jpeg
-          cmake -S jpeg -B jpeg/b $FLAGS -DENABLE_SHARED=OFF
-          cmake --build jpeg/b && cmake --install jpeg/b
           git clone -q --depth 1 -b 0.2.5 https://github.com/yaml/libyaml
           cmake -S libyaml -B libyaml/b $FLAGS -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTING=OFF -DCMAKE_POLICY_VERSION_MINIMUM=3.5
           cmake --build libyaml/b && cmake --install libyaml/b
@@ -50,6 +58,11 @@ jobs:
       - name: Build wheels
         env:
           GRADIO: ${{ inputs.version }}
+          NUMPY: ${{ inputs.numpy }}
+          PANDAS: ${{ inputs.pandas }}
+          PYDANTIC: ${{ inputs.pydantic }}
+          PILLOW: ${{ inputs.pillow }}
+          PYDANTIC_CORE: ${{ inputs.pydantic_core }}
         run: |
           cat > build.py <<'PY'
           import json, os, pathlib, re, shutil, subprocess as sp, sys, urllib.request
@@ -61,17 +74,21 @@ jobs:
 
           # Resolve the full dependency list using aarch64 Linux wheels
           plats = [f"--platform=manylinux{p}_aarch64" for p in ("2014", "_2_17", "_2_24", "_2_27", "_2_28")]
-          sp.run([sys.executable, "-m", "pip", "download", f"gradio=={os.environ['GRADIO']}",
+          # Resolve around the versions already on the phone
+          pins = root / "installed.txt"
+          pins.write_text("".join(f"{n}=={os.environ[n.upper()].strip()}\n" for n in ("numpy", "pandas", "pillow", "pydantic", "pydantic_core")))
+          sp.run([sys.executable, "-m", "pip", "download", "-c", pins, f"gradio=={os.environ['GRADIO']}",
                   "--only-binary=:all:", "--python-version=3.13", *plats, "-d", res], check=True)
 
           todo = []
           for f in res.glob("*.whl"):
+              if f.name.split("-")[0].lower() in ("numpy", "pandas", "pillow", "pydantic", "pydantic_core"):
+                  continue  # already installed in Pydroid3
               if f.name.endswith("-none-any.whl"):
                   shutil.copy(f, out)
               else:
                   todo.append(f.name.split("-")[:2])
-          # numpy first: pandas needs it to build
-          todo.sort(key=lambda x: (x[0] != "numpy", x[0]))
+          todo.sort()
 
           failed = []
           for name, ver in todo:
@@ -86,17 +103,11 @@ jobs:
                       urllib.request.urlretrieve(sd["url"], src / sd["filename"])
                       # maturin 1.17 fails when cross-compiling for Android, so hold it at 1.16.0
                       (root / "constraints.txt").write_text("maturin==1.16.0\n")
-                      extra = (f'PIP_FIND_LINKS="{raw}" PIP_CONSTRAINT="{root}/constraints.txt" '
-                               f'ANDROID_API_LEVEL=24 JPEG_ROOT="{root}/prefix" ZLIB_ROOT="{root}/prefix"')
+                      extra = (f'PIP_CONSTRAINT="{root}/constraints.txt" '
+                               f'ANDROID_API_LEVEL=24')
                       env = dict(os.environ, CIBW_BUILD="cp313-android_arm64_v8a",
                                  ANDROID_NDK_ROOT=os.environ["ANDROID_NDK_LATEST_HOME"],
-                                 CIBW_ENVIRONMENT=extra,
-                                 # Override the desktop-only hooks in numpy's and Pillow's pyproject.toml
-                                 CIBW_BEFORE_ALL="true", CIBW_BEFORE_BUILD="true", CIBW_TEST_SKIP="*")
-                      if name == "numpy":
-                          env["CIBW_CONFIG_SETTINGS"] = "setup-args=-Dallow-noblas=true"
-                      if name.lower() == "pillow":
-                          env["CIBW_CONFIG_SETTINGS"] = "raqm=disable imagequant=disable"
+                                 CIBW_ENVIRONMENT=extra, CIBW_TEST_SKIP="*")
                       log = root / "logs" / f"{name}.log"
                       log.parent.mkdir(exist_ok=True)
                       with log.open("w") as fh:
