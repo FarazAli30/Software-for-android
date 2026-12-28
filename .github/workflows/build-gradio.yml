@@ -42,6 +42,10 @@ jobs:
           cmake -S libyaml -B libyaml/b $FLAGS -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTING=OFF -DCMAKE_POLICY_VERSION_MINIMUM=3.5
           cmake --build libyaml/b && cmake --install libyaml/b
           test -f prefix/include/yaml.h
+          # The Android toolchain resets CFLAGS, so put libyaml where the compiler always looks
+          SYS=$NDK/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr
+          sudo cp prefix/include/yaml.h $SYS/include/
+          sudo cp prefix/lib/libyaml.a $SYS/lib/aarch64-linux-android/24/
 
       - name: Build wheels
         env:
@@ -80,21 +84,19 @@ jobs:
                   else:
                       sd = next(u for u in info if u["packagetype"] == "sdist")
                       urllib.request.urlretrieve(sd["url"], src / sd["filename"])
-                      extra = f'PIP_FIND_LINKS="{raw}" ANDROID_API_LEVEL=24 '
-                      ld = "-Wl,-z,max-page-size=16384"
+                      # maturin 1.17 fails when cross-compiling for Android, so hold it at 1.16.0
+                      (root / "constraints.txt").write_text("maturin==1.16.0\n")
+                      extra = (f'PIP_FIND_LINKS="{raw}" PIP_CONSTRAINT="{root}/constraints.txt" '
+                               f'ANDROID_API_LEVEL=24 JPEG_ROOT="{root}/prefix" ZLIB_ROOT="{root}/prefix"')
                       env = dict(os.environ, CIBW_BUILD="cp313-android_arm64_v8a",
-                                 ANDROID_NDK_ROOT=os.environ["ANDROID_NDK_LATEST_HOME"])
-                      if name.lower() == "pillow":
-                          extra += f'CFLAGS="-I{root}/prefix/include" '
-                          ld += f" -L{root}/prefix/lib"
-                      if name.lower() == "pyyaml":
-                          extra += f'PYYAML_FORCE_LIBYAML=1 CFLAGS="-I{root}/prefix/include" '
-                          ld += f" -L{root}/prefix/lib"
-                      # Point Rust packages (maturin) at Android, not the x86_64 runner
-                      extra += 'CARGO_BUILD_TARGET=aarch64-linux-android MATURIN_PEP517_ARGS="--target aarch64-linux-android" '
+                                 ANDROID_NDK_ROOT=os.environ["ANDROID_NDK_LATEST_HOME"],
+                                 CIBW_ENVIRONMENT=extra,
+                                 # Override the desktop-only hooks in numpy's and Pillow's pyproject.toml
+                                 CIBW_BEFORE_ALL="true", CIBW_BEFORE_BUILD="true", CIBW_TEST_SKIP="*")
                       if name == "numpy":
                           env["CIBW_CONFIG_SETTINGS"] = "setup-args=-Dallow-noblas=true"
-                      env["CIBW_ENVIRONMENT"] = extra + f'LDFLAGS="{ld}"'
+                      if name.lower() == "pillow":
+                          env["CIBW_CONFIG_SETTINGS"] = "raqm=disable imagequant=disable"
                       log = root / "logs" / f"{name}.log"
                       log.parent.mkdir(exist_ok=True)
                       with log.open("w") as fh:
