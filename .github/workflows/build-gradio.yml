@@ -86,7 +86,7 @@ jobs:
                       if name == "numpy":
                           env["CIBW_CONFIG_SETTINGS"] = "setup-args=-Dallow-noblas=true"
                       env["CIBW_ENVIRONMENT"] = extra + f'LDFLAGS="{ld}"'
-                      sp.run(["cibuildwheel", "--platform", "android", "--output-dir", raw,
+                      sp.run(["cibuildwheel", "--platform", "android", "--archs", "arm64_v8a", "--output-dir", raw,
                               src / sd["filename"]], env=env, check=True)
               except Exception as e:
                   print(e)
