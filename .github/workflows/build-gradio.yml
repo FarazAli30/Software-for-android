@@ -26,7 +26,7 @@ jobs:
           rustup target add aarch64-linux-android
           sudo apt-get update && sudo apt-get install -y nasm ninja-build pkg-config
 
-      - name: zlib and libjpeg for Pillow
+      - name: Native C libraries (zlib, libjpeg, libyaml)
         run: |
           set -e
           NDK=$ANDROID_NDK_LATEST_HOME
@@ -38,6 +38,10 @@ jobs:
           git clone -q --depth 1 -b 3.1.0 https://github.com/libjpeg-turbo/libjpeg-turbo jpeg
           cmake -S jpeg -B jpeg/b $FLAGS -DENABLE_SHARED=OFF
           cmake --build jpeg/b && cmake --install jpeg/b
+          git clone -q --depth 1 -b 0.2.5 https://github.com/yaml/libyaml
+          cmake -S libyaml -B libyaml/b $FLAGS -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTING=OFF -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+          cmake --build libyaml/b && cmake --install libyaml/b
+          test -f prefix/include/yaml.h
 
       - name: Build wheels
         env:
@@ -83,11 +87,21 @@ jobs:
                       if name.lower() == "pillow":
                           extra += f'CFLAGS="-I{root}/prefix/include" '
                           ld += f" -L{root}/prefix/lib"
+                      if name.lower() == "pyyaml":
+                          extra += f'PYYAML_FORCE_LIBYAML=1 CFLAGS="-I{root}/prefix/include" '
+                          ld += f" -L{root}/prefix/lib"
+                      # Point Rust packages (maturin) at Android, not the x86_64 runner
+                      extra += 'CARGO_BUILD_TARGET=aarch64-linux-android MATURIN_PEP517_ARGS="--target aarch64-linux-android" '
                       if name == "numpy":
                           env["CIBW_CONFIG_SETTINGS"] = "setup-args=-Dallow-noblas=true"
                       env["CIBW_ENVIRONMENT"] = extra + f'LDFLAGS="{ld}"'
-                      sp.run(["cibuildwheel", "--platform", "android", "--archs", "arm64_v8a", "--output-dir", raw,
-                              src / sd["filename"]], env=env, check=True)
+                      log = root / "logs" / f"{name}.log"
+                      log.parent.mkdir(exist_ok=True)
+                      with log.open("w") as fh:
+                          r = sp.run(["cibuildwheel", "--platform", "android", "--archs", "arm64_v8a", "--output-dir", raw,
+                              src / sd["filename"]], env=env, stdout=fh, stderr=sp.STDOUT)
+                      print(log.read_text(errors="replace"))
+                      r.check_returncode()
               except Exception as e:
                   print(e)
                   failed.append(f"{name}=={ver}")
@@ -118,6 +132,14 @@ jobs:
         with:
           name: gradio-pydroid3-wheels
           path: wheels/*.whl
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: build-logs
+          path: |
+            logs/
+            failed.txt
 
       - name: Fail if anything is missing
         run: |
