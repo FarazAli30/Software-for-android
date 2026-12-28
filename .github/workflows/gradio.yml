@@ -37,6 +37,42 @@ jobs:
           mkdir py raw && tar xzf py.tgz -C py
           TC=$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin
           m(){ f=$(python sd.py $1); mkdir "src-$1"; tar xzf "$f" -C "src-$1" --strip-components=1
+            if [ "$1" = "meteorjson==3.13.0" ]; then
+              (cd "src-$1" && python3 - <<'PY'
+              from pathlib import Path
+
+              def replace(path, old, new):
+                  p = Path(path)
+                  text = p.read_text()
+                  if old not in text:
+                      raise RuntimeError(f"Expected text not found in {path}")
+                  p.write_text(text.replace(old, new))
+
+              replace(
+                  "build.rs",
+                  '\n    #[cfg(all(target_arch = "x86_64", not(target_os = "macos")))]\n    if is_64_bit_python {\n        println!("cargo:rustc-cfg=feature=\\"avx512\\"");\n    }\n',
+                  '\n',
+              )
+
+              replace(
+                  "src/ffi/pystrref/mod.rs",
+                  '#[cfg(feature = "avx512")]\n#[cfg(CPython)]\nmod avx512;',
+                  '#[cfg(all(feature = "avx512", any(target_arch = "x86", target_arch = "x86_64")))]\n#[cfg(CPython)]\nmod avx512;',
+              )
+
+              replace(
+                  "src/ffi/pystrref/object.rs",
+                  '#[cfg(all(CPython, feature = "avx512"))]',
+                  '#[cfg(all(CPython, feature = "avx512", any(target_arch = "x86", target_arch = "x86_64")))]',
+              )
+
+              replace(
+                  "src/ffi/pystrref/object.rs",
+                  '#[cfg(not(feature = "avx512"))]\n        let str_ptr = unsafe { super::scalar::str_impl_kind_scalar(buf) };\n        #[cfg(feature = "avx512")]\n        let str_ptr = unsafe { STR_CREATE_FN(buf) };',
+                  '#[cfg(any(not(feature = "avx512"), not(any(target_arch = "x86", target_arch = "x86_64"))))]\n        let str_ptr = unsafe { super::scalar::str_impl_kind_scalar(buf) };\n        #[cfg(all(feature = "avx512", any(target_arch = "x86", target_arch = "x86_64")))]\n        let str_ptr = unsafe { STR_CREATE_FN(buf) };',
+              )
+              PY
+            ); fi
             (cd "src-$1" && ANDROID_API_LEVEL=24 PYO3_CROSS_LIB_DIR=$PWD/../py/prefix/lib PYO3_CROSS_PYTHON_VERSION=3.13 CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$TC/aarch64-linux-android24-clang CC_aarch64_linux_android=$TC/aarch64-linux-android24-clang AR_aarch64_linux_android=$TC/llvm-ar RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384" maturin build --release --target aarch64-linux-android -i python3.13 -o ../raw); }
           m meteorjson==3.13.0
           b audioop-lts==0.2.2
