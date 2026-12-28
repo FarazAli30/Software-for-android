@@ -1,0 +1,133 @@
+name: Build gradio wheelhouse for Pydroid3
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: gradio version
+        default: "6.34.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      - name: Tools
+        run: |
+          pip install -q cibuildwheel==4.4.0 wheel
+          rustup default stable
+          rustup target add aarch64-linux-android
+          sudo apt-get update && sudo apt-get install -y nasm ninja-build pkg-config
+
+      - name: zlib and libjpeg for Pillow
+        run: |
+          set -e
+          NDK=$ANDROID_NDK_LATEST_HOME
+          FLAGS="-G Ninja -DCMAKE_TOOLCHAIN_FILE=$NDK/build/cmake/android.toolchain.cmake -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24 -DCMAKE_INSTALL_PREFIX=$PWD/prefix -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON"
+          git clone -q --depth 1 -b v1.3.1 https://github.com/madler/zlib
+          cmake -S zlib -B zlib/b $FLAGS
+          cmake --build zlib/b && cmake --install zlib/b
+          rm -f prefix/lib/libz.so*
+          git clone -q --depth 1 -b 3.1.0 https://github.com/libjpeg-turbo/libjpeg-turbo jpeg
+          cmake -S jpeg -B jpeg/b $FLAGS -DENABLE_SHARED=OFF
+          cmake --build jpeg/b && cmake --install jpeg/b
+
+      - name: Build wheels
+        env:
+          GRADIO: ${{ inputs.version }}
+        run: |
+          cat > build.py <<'PY'
+          import json, os, pathlib, re, shutil, subprocess as sp, sys, urllib.request
+
+          root = pathlib.Path.cwd()
+          res, raw, out, src = (root / n for n in ("resolved", "raw", "wheels", "sdist"))
+          for d in (res, raw, out, src):
+              d.mkdir(exist_ok=True)
+
+          # Resolve the full dependency list using aarch64 Linux wheels
+          plats = [f"--platform=manylinux{p}_aarch64" for p in ("2014", "_2_17", "_2_24", "_2_27", "_2_28")]
+          sp.run([sys.executable, "-m", "pip", "download", f"gradio=={os.environ['GRADIO']}",
+                  "--only-binary=:all:", "--python-version=3.13", *plats, "-d", res], check=True)
+
+          todo = []
+          for f in res.glob("*.whl"):
+              if f.name.endswith("-none-any.whl"):
+                  shutil.copy(f, out)
+              else:
+                  todo.append(f.name.split("-")[:2])
+          # numpy first: pandas needs it to build
+          todo.sort(key=lambda x: (x[0] != "numpy", x[0]))
+
+          failed = []
+          for name, ver in todo:
+              print(f"::group::{name} {ver}", flush=True)
+              try:
+                  info = json.load(urllib.request.urlopen(f"https://pypi.org/pypi/{name}/{ver}/json"))["urls"]
+                  ready = [u for u in info if re.search(r"(cp313-cp313|abi3)-android_\d+_arm64_v8a", u["filename"])]
+                  if ready:
+                      urllib.request.urlretrieve(ready[0]["url"], raw / ready[0]["filename"])
+                  else:
+                      sd = next(u for u in info if u["packagetype"] == "sdist")
+                      urllib.request.urlretrieve(sd["url"], src / sd["filename"])
+                      extra = f'PIP_FIND_LINKS="{raw}" ANDROID_API_LEVEL=24 '
+                      ld = "-Wl,-z,max-page-size=16384"
+                      env = dict(os.environ, CIBW_BUILD="cp313-android_arm64_v8a",
+                                 ANDROID_NDK_ROOT=os.environ["ANDROID_NDK_LATEST_HOME"])
+                      if name.lower() == "pillow":
+                          extra += f'CFLAGS="-I{root}/prefix/include" '
+                          ld += f" -L{root}/prefix/lib"
+                      if name == "numpy":
+                          env["CIBW_CONFIG_SETTINGS"] = "setup-args=-Dallow-noblas=true"
+                      env["CIBW_ENVIRONMENT"] = extra + f'LDFLAGS="{ld}"'
+                      sp.run(["cibuildwheel", "--platform", "android", "--output-dir", raw,
+                              src / sd["filename"]], env=env, check=True)
+              except Exception as e:
+                  print(e)
+                  failed.append(f"{name}=={ver}")
+              print("::endgroup::", flush=True)
+
+          # Make the Android wheels installable by Pydroid3's pip
+          for whl in raw.glob("*.whl"):
+              if whl.name.endswith("-none-any.whl"):
+                  shutil.copy(whl, out)
+                  continue
+              tmp = root / "unpack"
+              shutil.rmtree(tmp, ignore_errors=True)
+              sp.run(["wheel", "unpack", whl, "-d", tmp], check=True)
+              tree = next(tmp.iterdir())
+              for so in tree.rglob("*.cpython-313*.so"):
+                  so.rename(so.with_name(so.name.split(".")[0] + ".so"))
+              meta = next(tree.glob("*.dist-info")) / "WHEEL"
+              text = re.sub(r"android_\d+_arm64_v8a", "linux_aarch64", meta.read_text())
+              meta.write_text(text)
+              sp.run(["wheel", "pack", tree, "-d", out], check=True)
+
+          (root / "failed.txt").write_text("\n".join(failed))
+          PY
+          python build.py
+          (cd wheels && zip -q ../gradio-pydroid3-wheels.zip *.whl && ls -l)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gradio-pydroid3-wheels
+          path: wheels/*.whl
+
+      - name: Fail if anything is missing
+        run: |
+          if [ -s failed.txt ]; then echo "Failed to build:"; cat failed.txt; exit 1; fi
+
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          V: ${{ inputs.version }}
+        run: |
+          gh release create "gradio-$V-${{ github.run_number }}-${{ github.run_attempt }}" gradio-pydroid3-wheels.zip \
+            -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" -t "gradio $V for Pydroid3" \
+            -n "Android arm64, Python 3.13. Unzip, then: pip install --no-index --find-links=FOLDER gradio" --latest=false
