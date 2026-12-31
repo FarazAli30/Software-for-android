@@ -56,6 +56,21 @@ jobs:
             done
           done
           for d in heif rsvg raw openjp2 jxl OpenEXR lcms2 gs webp tiff jpeg png freetype; do ls $M/lib | grep -qi "^lib$d" || { echo missing $d; exit 1; }; done
+          # potrace + mkbitmap (only dependency: zlib, part of Android), built as ctypes-loadable libs
+          curl -fsSL --retry 3 https://distfiles.macports.org/potrace/potrace-1.16.tar.gz -o potrace.tar.gz
+          echo "be8248a17dedd6ccbaab2fcc45835bb0502d062e40fbded3bc56028ce5eb7acc  potrace.tar.gz" | sha256sum -c
+          tar xzf potrace.tar.gz
+          mkdir -p $M/bin
+          (
+            cd potrace-1.16
+            ./configure -q --host=aarch64-linux-android --disable-shared CC=$TC/aarch64-linux-android28-clang AR=$TC/llvm-ar RANLIB=$TC/llvm-ranlib CFLAGS="-O2 -fPIC"
+            make -s -j$(nproc)
+            for t in potrace mkbitmap; do
+              o=$(make -s --no-print-directory -C src --eval="objs: ; @echo \$(${t}_OBJECTS)" objs)
+              (cd src && $TC/aarch64-linux-android28-clang -shared -Wl,-Bsymbolic -Wl,-z,max-page-size=16384 $o .libs/libpotrace.a -o $M/bin/$t.so -Wl,--no-undefined -lz -lm)
+              $TC/llvm-nm -D --defined-only $M/bin/$t.so | grep -qw main
+            done
+          )
           cd $M/lib
           L=$(ls | grep -v '^imagemagick.so$')
           for f in *; do
@@ -68,13 +83,14 @@ jobs:
           cp $R/etc/ImageMagick-7/*.xml $M/cfg/
           cp -n $R/share/ImageMagick-7/*.xml $M/cfg/ || true
           sed -i 's#/data/data/com.termux/files/usr/bin/##g' $M/cfg/delegates.xml
+          grep -q potrace $M/cfg/delegates.xml
           cp -rL $R/share/ghostscript/. $M/gs/ || true
           test -n "$(find $M/gs -name gs_init.ps)"
           F=/system/fonts/Roboto-Regular.ttf
           echo "<typemap><type name=\"Helvetica\" family=\"Helvetica\" glyphs=\"$F\"/><type name=\"Roboto\" family=\"Roboto\" glyphs=\"$F\"/></typemap>" > $M/cfg/type.xml
           echo '<fontconfig><dir>/system/fonts</dir><cachedir prefix="xdg">fontconfig</cachedir></fontconfig>' > $M/cfg/fonts.conf
           cat > $M/__init__.py <<'E'
-          import ctypes,os,sys,tempfile,subprocess
+          import ctypes,os,sys,tempfile,subprocess,site,sysconfig
           from functools import partial
           from glob import glob
           D=os.path.dirname(os.path.abspath(__file__))
@@ -90,20 +106,38 @@ jobs:
           def main(n="magick",a=None):
               g=[os.path.dirname(f) for f in glob(D+"/gs/**/gs_init.ps",recursive=True)]
               for k,v in (("MAGICK_CONFIGURE_PATH",D+"/cfg"),("MAGICK_TEMPORARY_PATH",tempfile.gettempdir()),("FONTCONFIG_FILE",D+"/cfg/fonts.conf"),("GS_LIB",":".join(g+[D+"/gs/lib",D+"/gs/Resource/Font",D+"/gs/fonts"])),("GS_FONTPATH","/system/fonts")):os.environ.setdefault(k,v)
+              s=[os.path.dirname(sys.executable),sysconfig.get_path("scripts"),os.path.join(site.USER_BASE,"bin")]
+              os.environ["PATH"]=os.pathsep.join([os.environ.get("PATH",""),*s])
               _load()
               v=[os.fsencode(x) for x in [n,*(sys.argv[1:] if a is None else a)]]
               r=ctypes.CDLL(D+"/lib/imagemagick.so").magick_main(len(v),(ctypes.c_char_p*(len(v)+1))(*v,None))
               ctypes.CDLL(None).fflush(None)
               return r
           def run(*a,**k):return subprocess.run([sys.executable,"-m","imagemagick",*map(str,a)],**k)
+          def _tool(n,*a,**k):return subprocess.run([sys.executable,"-m","imagemagick._trace",n,*map(str,a)],**k)
+          potrace=partial(_tool,"potrace")
+          mkbitmap=partial(_tool,"mkbitmap")
           for c in ("magick","convert","identify","mogrify","composite","montage","compare","stream","conjure"):globals()[c]=partial(main,c)
           E
           printf 'import sys\nfrom . import main\nsys.exit(main())\n' > $M/__main__.py
+          cat > $M/_trace.py <<'E'
+          import ctypes,os,sys
+          D=os.path.dirname(os.path.abspath(__file__))
+          def _main(n,a):
+              v=[os.fsencode(x) for x in [n,*a]]
+              lib=ctypes.CDLL(D+"/bin/"+n+".so")
+              r=lib.main(len(v),(ctypes.c_char_p*(len(v)+1))(*v,None))
+              ctypes.CDLL(None).fflush(None)
+              return r
+          def potrace():return _main("potrace",sys.argv[1:])
+          def mkbitmap():return _main("mkbitmap",sys.argv[1:])
+          if __name__=="__main__":sys.exit(_main(sys.argv[1],sys.argv[2:]))
+          E
           cat > setup.py <<'E'
           import os
           from setuptools import setup
           C="magick convert identify mogrify composite montage compare stream conjure".split()
-          setup(name="imagemagick-pydroid",version=os.environ["V"],packages=["imagemagick"],package_data={"imagemagick":["lib/*","cfg/*","gs/**/*"]},zip_safe=False,entry_points={"console_scripts":[f"{c}=imagemagick:{c}" for c in C]})
+          setup(name="imagemagick-pydroid",version=os.environ["V"],packages=["imagemagick"],package_data={"imagemagick":["lib/*","bin/*","cfg/*","gs/**/*"]},zip_safe=False,entry_points={"console_scripts":[f"{c}=imagemagick:{c}" for c in C]+[f"{t}=imagemagick._trace:{t}" for t in ("potrace","mkbitmap")]})
           E
           python -m build -w
       - uses: actions/upload-artifact@v4
@@ -113,4 +147,4 @@ jobs:
       - name: Release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "imagemagick-$V-${{ github.run_number }}-${{ github.run_attempt }}" pkg/dist/*.whl -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" -t "ImageMagick $V for Pydroid3" -n "Android arm64, API 28+, any Python 3. Binaries from Termux packages (includes AGPL Ghostscript and GPL x265)." --latest=false
+        run: gh release create "imagemagick-$V-${{ github.run_number }}-${{ github.run_attempt }}" pkg/dist/*.whl -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" -t "ImageMagick $V for Pydroid3" -n "Android arm64, API 28+, any Python 3. Binaries from Termux packages (includes AGPL Ghostscript and GPL x265), plus potrace and mkbitmap 1.16 (GPL-2) built from source." --latest=false
