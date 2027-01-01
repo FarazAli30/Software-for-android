@@ -36,10 +36,10 @@ permissions:
   contents: write
 
 env:
-  API: \${{ inputs.api }}
-  ARCH: \${{ inputs.arch }}
-  TINYASR_REF: \${{ inputs.tinyasr_ref }}
-  WHEEL_VERSION: \${{ inputs.version }}
+  API: ${{ inputs.api }}
+  ARCH: ${{ inputs.arch }}
+  TINYASR_REF: ${{ inputs.tinyasr_ref }}
+  WHEEL_VERSION: ${{ inputs.version }}
   TARGET: aarch64-linux-android
 
 jobs:
@@ -56,44 +56,44 @@ jobs:
         run: |
           if ! command -v rustup >/dev/null 2>&1; then
             curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
-            echo "\$HOME/.cargo/bin" >> "\$GITHUB_PATH"
-            export PATH="\$HOME/.cargo/bin:\$PATH"
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
           else
             rustup update stable
             rustup default stable
           fi
-          rustup target add "\$TARGET"
+          rustup target add "$TARGET"
           rustc --version
           cargo --version
 
       - name: Clone dkaraush/tinyasr
         run: |
-          git clone --depth 1 --branch "\$TINYASR_REF" https://github.com/dkaraush/tinyasr.git src-tinyasr || {
+          git clone --depth 1 --branch "$TINYASR_REF" https://github.com/dkaraush/tinyasr.git src-tinyasr || {
             git clone https://github.com/dkaraush/tinyasr.git src-tinyasr
-            git -C src-tinyasr checkout "\$TINYASR_REF"
+            git -C src-tinyasr checkout "$TINYASR_REF"
           }
-          echo "TINYASR_SHA=\$(git -C src-tinyasr rev-parse --short HEAD)" >> "\$GITHUB_ENV"
+          echo "TINYASR_SHA=$(git -C src-tinyasr rev-parse --short HEAD)" >> "$GITHUB_ENV"
           cat src-tinyasr/Cargo.toml
 
       - name: Cross-compile libtinyasr.so with Android NDK
         run: |
           set -euo pipefail
-          NDK="\${ANDROID_NDK_LATEST_HOME:-\${ANDROID_NDK_HOME:-}}"
-          if [ -z "\$NDK" ]; then
+          NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [ -z "$NDK" ]; then
             echo "ERROR: ANDROID_NDK_LATEST_HOME is not set" >&2
             exit 1
           fi
-          echo "Using NDK: \$NDK"
+          echo "Using NDK: $NDK"
 
-          TOOLCHAIN="\$NDK/toolchains/llvm/prebuilt/linux-x86_64"
-          CLANG="\$TOOLCHAIN/bin/\${TARGET}\${API}-clang"
-          AR="\$TOOLCHAIN/bin/llvm-ar"
-          STRIP="\$TOOLCHAIN/bin/llvm-strip"
-          READELF="\$TOOLCHAIN/bin/llvm-readelf"
+          TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64"
+          CLANG="$TOOLCHAIN/bin/${TARGET}${API}-clang"
+          AR="$TOOLCHAIN/bin/llvm-ar"
+          STRIP="$TOOLCHAIN/bin/llvm-strip"
+          READELF="$TOOLCHAIN/bin/llvm-readelf"
 
-          test -x "\$CLANG"
+          test -x "$CLANG"
 
-          case "\$ARCH" in
+          case "$ARCH" in
             neon)
               TARGET_FEATURES="+neon"
               ;;
@@ -104,44 +104,44 @@ jobs:
               TARGET_FEATURES="+neon,+dotprod,+i8mm"
               ;;
             *)
-              echo "Unsupported arch option: \$ARCH" >&2
+              echo "Unsupported arch option: $ARCH" >&2
               exit 1
               ;;
           esac
 
-          export CC_aarch64_linux_android="\$CLANG"
-          export AR_aarch64_linux_android="\$AR"
-          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="\$CLANG"
-          export CARGO_TARGET_AARCH64_LINUX_ANDROID_AR="\$AR"
-          export RUSTFLAGS="-C target-feature=\${TARGET_FEATURES} -C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-soname,libtinyasr.so"
+          export CC_aarch64_linux_android="$CLANG"
+          export AR_aarch64_linux_android="$AR"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CLANG"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_AR="$AR"
+          export RUSTFLAGS="-C target-feature=${TARGET_FEATURES} -C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-soname,libtinyasr.so"
 
           cd src-tinyasr
           cargo rustc \
             --release \
-            --target "\$TARGET" \
+            --target "$TARGET" \
             --features c-api \
             --lib \
             --crate-type cdylib
 
-          SO_PATH="target/\${TARGET}/release/libtinyasr.so"
-          test -f "\$SO_PATH"
-          "\$STRIP" --strip-unneeded "\$SO_PATH"
-          ls -lh "\$SO_PATH"
+          SO_PATH="target/${TARGET}/release/libtinyasr.so"
+          test -f "$SO_PATH"
+          "$STRIP" --strip-unneeded "$SO_PATH"
+          ls -lh "$SO_PATH"
 
           echo "=== Needed shared libraries (must be Bionic/system only) ==="
-          "\$READELF" -d "\$SO_PATH" | grep NEEDED || true
-          BAD_NEEDED="\$("\$READELF" -d "\$SO_PATH" | grep NEEDED | grep -vE 'libc\.so|libdl\.so|libm\.so|liblog\.so' || true)"
-          if [ -n "\$BAD_NEEDED" ]; then
+          "$READELF" -d "$SO_PATH" | grep NEEDED || true
+          BAD_NEEDED="$("$READELF" -d "$SO_PATH" | grep NEEDED | grep -vE 'libc\.so|libdl\.so|libm\.so|liblog\.so' || true)"
+          if [ -n "$BAD_NEEDED" ]; then
             echo "ERROR: Unexpected shared library dependencies:" >&2
-            echo "\$BAD_NEEDED" >&2
+            echo "$BAD_NEEDED" >&2
             exit 1
           fi
 
           echo "=== Program header alignment (verify 0x4000 / 16 KB page size) ==="
-          "\$READELF" -l "\$SO_PATH" | grep -A1 LOAD || true
+          "$READELF" -l "$SO_PATH" | grep -A1 LOAD || true
 
           echo "=== Key exported C API symbols ==="
-          "\$READELF" -Ws "\$SO_PATH" | grep -E 'tinyasr_(version|load_file|free|file_new|file_push|file_next|file_finish|file_free)' | head -n 20
+          "$READELF" -Ws "$SO_PATH" | grep -E 'tinyasr_(version|load_file|free|file_new|file_push|file_next|file_finish|file_free)' | head -n 20
 
       - name: Assemble Pydroid 3 wheel
         run: |
@@ -526,30 +526,29 @@ jobs:
 
       - name: Publish release
         env:
-          GH_TOKEN: \${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG="tinyasr-\${{ github.run_number }}-\${{ github.run_attempt }}"
-          NOTES=\$(cat << EOF
-          TinyASR for Pydroid 3 (Android arm64-v8a, API \${{ inputs.api }}+, any Python 3).
+          TAG="tinyasr-${{ github.run_number }}-${{ github.run_attempt }}"
+          NOTES=$(cat << EOF
+          TinyASR for Pydroid 3 (Android arm64-v8a, API ${{ inputs.api }}+, any Python 3).
 
-          - Upstream: \`dkaraush/tinyasr@\${TINYASR_SHA}\`
-          - SIMD features: \`\${ARCH}\`
+          - Upstream: \`dkaraush/tinyasr@${TINYASR_SHA}\`
+          - SIMD features: \`${ARCH}\`
           - Page size alignment: 16 KB (\`-Wl,-z,max-page-size=16384\`)
           - Wheel tag: \`py3-none-any\` (Pydroid 3 pip compatible; bundles \`libtinyasr.so\` + \`include/tinyasr.h\`)
 
           Install in Pydroid 3:
           \`\`\`bash
-          pip install tinyasr-\${WHEEL_VERSION}-py3-none-any.whl
+          pip install tinyasr-${WHEEL_VERSION}-py3-none-any.whl
           python -m tinyasr version
           \`\`\`
 
           Model packs (decompress \`.gz\` before loading): https://huggingface.co/TelegramMessenger/TinyASR
           EOF
           )
-          gh release create "\$TAG" wheelhouse/*.whl \
-            --repo "\${{ github.repository }}" \
-            --target "\${{ github.sha }}" \
-            --title "TinyASR \${WHEEL_VERSION} for Pydroid3 (\${ARCH})" \
-            --notes "\$NOTES" \
+          gh release create "$TAG" wheelhouse/*.whl \
+            --repo "${{ github.repository }}" \
+            --target "${{ github.sha }}" \
+            --title "TinyASR ${WHEEL_VERSION} for Pydroid3 (${ARCH})" \
+            --notes "$NOTES" \
             --latest=false
-
