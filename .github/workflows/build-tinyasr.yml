@@ -1,0 +1,552 @@
+name: Build tinyasr for Pydroid3
+
+on:
+  workflow_dispatch:
+    inputs:
+      api:
+        description: "Minimum Android API level (28+ recommended for Pydroid 3)"
+        required: true
+        default: "28"
+        type: choice
+        options:
+          - "28"
+          - "26"
+          - "24"
+      arch:
+        description: "ARM64 SIMD target features"
+        required: true
+        default: "neon+dotprod"
+        type: choice
+        options:
+          - "neon+dotprod"
+          - "neon"
+          - "neon+dotprod+i8mm"
+      tinyasr_ref:
+        description: "Git branch, tag, or commit of dkaraush/tinyasr"
+        required: true
+        default: "main"
+        type: string
+      version:
+        description: "Wheel version label (leave default to match Cargo.toml)"
+        required: true
+        default: "0.1.0"
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  API: ${{ inputs.api }}
+  ARCH: ${{ inputs.arch }}
+  TINYASR_REF: ${{ inputs.tinyasr_ref }}
+  WHEEL_VERSION: ${{ inputs.version }}
+  TARGET: aarch64-linux-android
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      - name: Install Rust toolchain (edition 2024)
+        run: |
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          else
+            rustup update stable
+            rustup default stable
+          fi
+          rustup target add "$TARGET"
+          rustc --version
+          cargo --version
+
+      - name: Clone dkaraush/tinyasr
+        run: |
+          git clone --depth 1 --branch "$TINYASR_REF" https://github.com/dkaraush/tinyasr.git src-tinyasr || {
+            git clone https://github.com/dkaraush/tinyasr.git src-tinyasr
+            git -C src-tinyasr checkout "$TINYASR_REF"
+          }
+          echo "TINYASR_SHA=$(git -C src-tinyasr rev-parse --short HEAD)" >> "$GITHUB_ENV"
+          cat src-tinyasr/Cargo.toml
+
+      - name: Cross-compile libtinyasr.so with Android NDK
+        run: |
+          set -euo pipefail
+          NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [ -z "$NDK" ]; then
+            echo "ERROR: ANDROID_NDK_LATEST_HOME is not set" >&2
+            exit 1
+          fi
+          echo "Using NDK: $NDK"
+
+          TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64"
+          CLANG="$TOOLCHAIN/bin/${TARGET}${API}-clang"
+          AR="$TOOLCHAIN/bin/llvm-ar"
+          STRIP="$TOOLCHAIN/bin/llvm-strip"
+          READELF="$TOOLCHAIN/bin/llvm-readelf"
+
+          test -x "$CLANG"
+
+          case "$ARCH" in
+            neon)
+              TARGET_FEATURES="+neon"
+              ;;
+            neon+dotprod)
+              TARGET_FEATURES="+neon,+dotprod"
+              ;;
+            neon+dotprod+i8mm)
+              TARGET_FEATURES="+neon,+dotprod,+i8mm"
+              ;;
+            *)
+              echo "Unsupported arch option: $ARCH" >&2
+              exit 1
+              ;;
+          esac
+
+          export CC_aarch64_linux_android="$CLANG"
+          export AR_aarch64_linux_android="$AR"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CLANG"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_AR="$AR"
+          export RUSTFLAGS="-C target-feature=${TARGET_FEATURES} -C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-soname,libtinyasr.so"
+
+          cd src-tinyasr
+          cargo rustc \
+            --release \
+            --target "$TARGET" \
+            --features c-api \
+            --lib \
+            --crate-type cdylib
+
+          SO_PATH="target/${TARGET}/release/libtinyasr.so"
+          test -f "$SO_PATH"
+          "$STRIP" --strip-unneeded "$SO_PATH"
+          ls -lh "$SO_PATH"
+
+          echo "=== Needed shared libraries (must be Bionic/system only) ==="
+          "$READELF" -d "$SO_PATH" | grep NEEDED || true
+          BAD_NEEDED="$("$READELF" -d "$SO_PATH" | grep NEEDED | grep -vE 'libc\.so|libdl\.so|libm\.so|liblog\.so' || true)"
+          if [ -n "$BAD_NEEDED" ]; then
+            echo "ERROR: Unexpected shared library dependencies:" >&2
+            echo "$BAD_NEEDED" >&2
+            exit 1
+          fi
+
+          echo "=== Program header alignment (verify 0x4000 / 16 KB page size) ==="
+          "$READELF" -l "$SO_PATH" | grep -A1 LOAD || true
+
+          echo "=== Key exported C API symbols ==="
+          "$READELF" -Ws "$SO_PATH" | grep -E 'tinyasr_(version|load_file|free|file_new|file_push|file_next|file_finish|file_free)' | head -n 20
+
+      - name: Assemble Pydroid 3 wheel
+        run: |
+          python3 - << 'PY'
+          import base64
+          import hashlib
+          import os
+          import pathlib
+          import shutil
+          import zipfile
+
+          root = pathlib.Path(".").resolve()
+          src = root / "src-tinyasr"
+          so_file = src / "target" / os.environ["TARGET"] / "release" / "libtinyasr.so"
+          version = os.environ["WHEEL_VERSION"].strip()
+          api = os.environ["API"].strip()
+          arch = os.environ["ARCH"].strip()
+          sha = os.environ["TINYASR_SHA"].strip()
+
+          stage = root / "wheel_stage"
+          if stage.exists():
+              shutil.rmtree(stage)
+
+          pkg = stage / "tinyasr"
+          inc = pkg / "include"
+          dist_info = stage / f"tinyasr-{version}.dist-info"
+          wheelhouse = root / "wheelhouse"
+          for d in (pkg, inc, dist_info, wheelhouse):
+              d.mkdir(parents=True, exist_ok=True)
+
+          # Bundle native library, headers, and license
+          shutil.copy2(so_file, pkg / "libtinyasr.so")
+          for hdr in ("tinyasr.h", "tinylid.h"):
+              hdr_path = src / "include" / hdr
+              if hdr_path.exists():
+                  shutil.copy2(hdr_path, inc / hdr)
+          if (src / "LICENSE").exists():
+              shutil.copy2(src / "LICENSE", dist_info / "LICENSE")
+
+          init_py = '''"""Python ctypes wrapper for TinyASR (built for Android arm64 / Pydroid 3)."""
+
+          from __future__ import annotations
+
+          import ctypes
+          import json
+          import pathlib
+          import struct
+          import wave
+          from typing import Any, List, Optional
+
+          __all__ = ["Model", "load_raw_lib", "version", "lib_path"]
+
+          _LIB_CACHE: Optional[ctypes.CDLL] = None
+
+
+          def lib_path() -> pathlib.Path:
+              """Return the path to the bundled libtinyasr.so."""
+              return pathlib.Path(__file__).resolve().parent / "libtinyasr.so"
+
+
+          def load_raw_lib() -> ctypes.CDLL:
+              """Load and return the underlying libtinyasr.so ctypes handle."""
+              global _LIB_CACHE
+              if _LIB_CACHE is not None:
+                  return _LIB_CACHE
+
+              path = lib_path()
+              if not path.is_file():
+                  raise FileNotFoundError(f"Bundled library not found: {path}")
+
+              lib = ctypes.CDLL(str(path))
+
+              # Core / model API (verified against include/tinyasr.h)
+              lib.tinyasr_version.argtypes = []
+              lib.tinyasr_version.restype = ctypes.c_uint32
+
+              lib.tinyasr_load_file.argtypes = [
+                  ctypes.c_char_p,
+                  ctypes.c_char_p,
+                  ctypes.c_char_p,
+                  ctypes.c_size_t,
+              ]
+              lib.tinyasr_load_file.restype = ctypes.c_void_p
+
+              lib.tinyasr_free.argtypes = [ctypes.c_void_p]
+              lib.tinyasr_free.restype = None
+
+              lib.tinyasr_lang_count.argtypes = [ctypes.c_void_p]
+              lib.tinyasr_lang_count.restype = ctypes.c_uint32
+
+              lib.tinyasr_lang.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+              lib.tinyasr_lang.restype = ctypes.c_char_p
+
+              lib.tinyasr_set_threads.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+              lib.tinyasr_set_threads.restype = None
+
+              # File transcription API
+              lib.tinyasr_file_new.argtypes = [
+                  ctypes.c_void_p,
+                  ctypes.c_char_p,
+                  ctypes.c_uint32,
+                  ctypes.c_char_p,
+                  ctypes.c_size_t,
+              ]
+              lib.tinyasr_file_new.restype = ctypes.c_void_p
+
+              lib.tinyasr_file_push.argtypes = [
+                  ctypes.c_void_p,
+                  ctypes.POINTER(ctypes.c_float),
+                  ctypes.c_size_t,
+              ]
+              lib.tinyasr_file_push.restype = None
+
+              lib.tinyasr_file_next.argtypes = [ctypes.c_void_p]
+              lib.tinyasr_file_next.restype = ctypes.c_char_p
+
+              lib.tinyasr_file_finish.argtypes = [ctypes.c_void_p]
+              lib.tinyasr_file_finish.restype = None
+
+              lib.tinyasr_file_free.argtypes = [ctypes.c_void_p]
+              lib.tinyasr_file_free.restype = None
+
+              _LIB_CACHE = lib
+              return lib
+
+
+          def version() -> int:
+              """Return the TinyASR C API / model format version integer."""
+              return int(load_raw_lib().tinyasr_version())
+
+
+          def _read_wav_16k_mono_f32(path: str | pathlib.Path) -> tuple[ctypes.Array, int]:
+              """Read a 16 kHz mono 16-bit PCM WAV file into a float32 ctypes array."""
+              with wave.open(str(path), "rb") as wf:
+                  if wf.getnchannels() != 1:
+                      raise ValueError(f"Expected mono WAV (1 channel), got {wf.getnchannels()}")
+                  if wf.getsampwidth() != 2:
+                      raise ValueError(f"Expected 16-bit PCM WAV (sampwidth=2), got {wf.getsampwidth()}")
+                  if wf.getframerate() != 16000:
+                      raise ValueError(f"Expected 16000 Hz WAV, got {wf.getframerate()}")
+                  raw = wf.readframes(wf.getnframes())
+
+              count = len(raw) // 2
+              samples = struct.unpack(f"<{count}h", raw)
+              buf = (ctypes.c_float * count)()
+              scale = 1.0 / 32768.0
+              for i, s in enumerate(samples):
+                  buf[i] = s * scale
+              return buf, count
+
+
+          class Model:
+              """High-level wrapper around a loaded TinyASR model pack + Silero VAD."""
+
+              def __init__(
+                  self,
+                  asr_path: str | pathlib.Path,
+                  vad_path: str | pathlib.Path,
+                  threads: Optional[int] = None,
+              ) -> None:
+                  self._lib = load_raw_lib()
+                  err = ctypes.create_string_buffer(512)
+                  handle = self._lib.tinyasr_load_file(
+                      str(asr_path).encode("utf-8"),
+                      str(vad_path).encode("utf-8"),
+                      err,
+                      len(err),
+                  )
+                  if not handle:
+                      msg = err.value.decode("utf-8", errors="replace") or "tinyasr_load_file failed"
+                      raise RuntimeError(msg)
+                  self._handle = handle
+                  if threads is not None:
+                      self.set_threads(threads)
+
+              def close(self) -> None:
+                  if getattr(self, "_handle", None):
+                      self._lib.tinyasr_free(self._handle)
+                      self._handle = None
+
+              def __enter__(self) -> "Model":
+                  return self
+
+              def __exit__(self, *_: Any) -> None:
+                  self.close()
+
+              def __del__(self) -> None:
+                  self.close()
+
+              def set_threads(self, n: int) -> None:
+                  self._lib.tinyasr_set_threads(self._handle, int(n))
+
+              @property
+              def languages(self) -> List[str]:
+                  n = int(self._lib.tinyasr_lang_count(self._handle))
+                  langs: List[str] = []
+                  for i in range(n):
+                      ptr = self._lib.tinyasr_lang(self._handle, i)
+                      if ptr:
+                          langs.append(ptr.decode("utf-8"))
+                  return langs
+
+              def transcribe_pcm(
+                  self,
+                  pcm_buf: ctypes.Array,
+                  n_samples: int,
+                  language: str,
+                  beam: int = 4,
+                  chunk_samples: int = 16000 * 30,
+              ) -> List[dict[str, Any]]:
+                  """Transcribe 16 kHz mono float32 PCM samples for one language code."""
+                  if not language or "," in language:
+                      raise ValueError("Pass exactly one language code (e.g. 'en', 'ur', 'ar').")
+
+                  err = ctypes.create_string_buffer(512)
+                  f_handle = self._lib.tinyasr_file_new(
+                      self._handle,
+                      language.encode("utf-8"),
+                      int(beam),
+                      err,
+                      len(err),
+                  )
+                  if not f_handle:
+                      msg = err.value.decode("utf-8", errors="replace") or "tinyasr_file_new failed"
+                      raise RuntimeError(msg)
+
+                  pieces: List[dict[str, Any]] = []
+                  try:
+                      offset = 0
+                      base_addr = ctypes.addressof(pcm_buf)
+                      while offset < n_samples:
+                          take = min(chunk_samples, n_samples - offset)
+                          ptr = ctypes.cast(
+                              base_addr + offset * ctypes.sizeof(ctypes.c_float),
+                              ctypes.POINTER(ctypes.c_float),
+                          )
+                          self._lib.tinyasr_file_push(f_handle, ptr, take)
+                          while True:
+                              out = self._lib.tinyasr_file_next(f_handle)
+                              if not out:
+                                  break
+                              pieces.extend(json.loads(out.decode("utf-8")))
+                          offset += take
+
+                      self._lib.tinyasr_file_finish(f_handle)
+                      while True:
+                          out = self._lib.tinyasr_file_next(f_handle)
+                          if not out:
+                              break
+                          pieces.extend(json.loads(out.decode("utf-8")))
+                  finally:
+                      self._lib.tinyasr_file_free(f_handle)
+
+                  return pieces
+
+              def transcribe_wav(
+                  self,
+                  wav_path: str | pathlib.Path,
+                  language: str,
+                  beam: int = 4,
+              ) -> List[dict[str, Any]]:
+                  """Transcribe a 16 kHz mono 16-bit PCM WAV file."""
+                  buf, count = _read_wav_16k_mono_f32(wav_path)
+                  return self.transcribe_pcm(buf, count, language=language, beam=beam)
+          '''
+
+          main_py = '''"""CLI entry point for tinyasr on Pydroid 3."""
+
+          from __future__ import annotations
+
+          import argparse
+          import json
+          import sys
+
+          from . import Model, lib_path, version
+
+
+          def main(argv: list[str] | None = None) -> int:
+              parser = argparse.ArgumentParser(prog="tinyasr", description="Offline TinyASR (Android arm64)")
+              sub = parser.add_subparsers(dest="cmd", required=True)
+
+              sub.add_parser("version", help="Print TinyASR C API version and library path")
+
+              p_langs = sub.add_parser("langs", help="List language codes in a .tzf model pack")
+              p_langs.add_argument("--model", required=True, help="Path to uncompressed .tzf model pack")
+              p_langs.add_argument("--vad", required=True, help="Path to silero_vad.onnx")
+
+              p_tr = sub.add_parser("transcribe", help="Transcribe a 16 kHz mono 16-bit PCM WAV file")
+              p_tr.add_argument("wav", help="Path to 16 kHz mono 16-bit PCM .wav file")
+              p_tr.add_argument("--model", required=True, help="Path to uncompressed .tzf model pack")
+              p_tr.add_argument("--vad", required=True, help="Path to silero_vad.onnx")
+              p_tr.add_argument("--lang", required=True, help="Single language code (e.g. en, ur, es)")
+              p_tr.add_argument("--beam", type=int, default=4, help="Beam width (0/4 default, 1 greedy)")
+              p_tr.add_argument("--threads", type=int, default=None, help="Worker thread count")
+              p_tr.add_argument("--json", action="store_true", help="Output JSON segments with timestamps")
+
+              args = parser.parse_args(argv)
+
+              if args.cmd == "version":
+                  print(f"tinyasr C API v{version()} ({lib_path()})")
+                  return 0
+
+              if args.cmd == "langs":
+                  with Model(args.model, args.vad) as m:
+                      print("\\n".join(m.languages))
+                  return 0
+
+              if args.cmd == "transcribe":
+                  with Model(args.model, args.vad, threads=args.threads) as m:
+                      pieces = m.transcribe_wav(args.wav, language=args.lang, beam=args.beam)
+                  if args.json:
+                      print(json.dumps(pieces, ensure_ascii=False, indent=2))
+                  else:
+                      print(" ".join(p.get("text", "").strip() for p in pieces if p.get("text")))
+                  return 0
+
+              return 1
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+          '''
+
+          # Strip the common indentation introduced by the inline heredoc
+          import textwrap
+          (pkg / "__init__.py").write_text(textwrap.dedent(init_py), encoding="utf-8")
+          (pkg / "__main__.py").write_text(textwrap.dedent(main_py), encoding="utf-8")
+
+          metadata = textwrap.dedent(f"""\
+              Metadata-Version: 2.1
+              Name: tinyasr
+              Version: {version}
+              Summary: TinyASR native library + Python ctypes wrapper for Android arm64 / Pydroid 3
+              Home-page: https://github.com/dkaraush/tinyasr
+              License: Apache-2.0
+              Requires-Python: >=3.8
+              Description-Content-Type: text/markdown
+
+              Built from `dkaraush/tinyasr@{sha}` for Android `arm64-v8a` (API {api}+, SIMD `{arch}`, 16 KB page aligned).
+              Download uncompressed `.tzf` model packs and `silero_vad.onnx` from https://huggingface.co/TelegramMessenger/TinyASR.
+          """)
+          (dist_info / "METADATA").write_text(metadata, encoding="utf-8")
+
+          wheel_meta = textwrap.dedent("""\
+              Wheel-Version: 1.0
+              Generator: build-tinyasr.yml
+              Root-Is-Purelib: true
+              Tag: py3-none-any
+          """)
+          (dist_info / "WHEEL").write_text(wheel_meta, encoding="utf-8")
+
+          entry_points = "[console_scripts]\ntinyasr = tinyasr.__main__:main\n"
+          (dist_info / "entry_points.txt").write_text(entry_points, encoding="utf-8")
+
+          whl_path = wheelhouse / f"tinyasr-{version}-py3-none-any.whl"
+          records = []
+          with zipfile.ZipFile(whl_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+              for f in sorted(stage.rglob("*")):
+                  if f.is_dir():
+                      continue
+                  arcname = f.relative_to(stage).as_posix()
+                  data = f.read_bytes()
+                  info = zipfile.ZipInfo(arcname)
+                  info.compress_type = zipfile.ZIP_DEFLATED
+                  info.external_attr = (0o755 if f.suffix == ".so" else 0o644) << 16
+                  zf.writestr(info, data)
+                  digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode("ascii")
+                  records.append(f"{arcname},sha256={digest},{len(data)}")
+
+              record_name = f"tinyasr-{version}.dist-info/RECORD"
+              records.append(f"{record_name},,")
+              zf.writestr(record_name, ("\n".join(records) + "\n").encode("utf-8"))
+
+          print(f"Built {whl_path} ({whl_path.stat().st_size / 1024:.1f} KiB)")
+          PY
+
+      - name: Upload wheel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tinyasr-pydroid3-arm64
+          path: wheelhouse/*.whl
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="tinyasr-${{ github.run_number }}-${{ github.run_attempt }}"
+          NOTES=$(cat << EOF
+          TinyASR for Pydroid 3 (Android arm64-v8a, API ${{ inputs.api }}+, any Python 3).
+
+          - Upstream: \`dkaraush/tinyasr@${TINYASR_SHA}\`
+          - SIMD features: \`${ARCH}\`
+          - Page size alignment: 16 KB (\`-Wl,-z,max-page-size=16384\`)
+          - Wheel tag: \`py3-none-any\` (Pydroid 3 pip compatible; bundles \`libtinyasr.so\` + \`include/tinyasr.h\`)
+
+          Install in Pydroid 3:
+          \`\`\`bash
+          pip install tinyasr-${WHEEL_VERSION}-py3-none-any.whl
+          python -m tinyasr version
+          \`\`\`
+
+          Model packs (decompress \`.gz\` before loading): https://huggingface.co/TelegramMessenger/TinyASR
+          EOF
+          )
+          gh release create "$TAG" wheelhouse/*.whl \
+            --title "TinyASR ${WHEEL_VERSION} for Pydroid3 (${ARCH})" \
+            --notes "$NOTES" \
+            --latest=false
