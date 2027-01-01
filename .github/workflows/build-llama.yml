@@ -10,10 +10,6 @@ on:
         options:
           - armv8.2-a+dotprod
           - armv8-a
-      multimodal:
-        description: "Also build libmtmd (image input)"
-        type: boolean
-        default: false
 
 permissions:
   contents: write   # to publish the wheel as a release
@@ -32,6 +28,12 @@ jobs:
           curl -fsSL --retry 5 --retry-all-errors -o src.tar.gz https://files.pythonhosted.org/packages/6c/50/e3eba8a25c3927659da15d80bdc3f5ce8692f4f7cda16eeabde5185e1164/llama_cpp_python-0.3.38.tar.gz
           echo "0570c9736b5e2a239b651da18687238eeba7fc2369dcdfd8cbb009dc1321e23f  src.tar.gz" | sha256sum -c
           tar xzf src.tar.gz
+          # Dory 2.0 is not in upstream llama.cpp yet (ggml-org/llama.cpp#32766): use the pinned branch from NVIDIA's model card
+          curl -fsSL --retry 5 --retry-all-errors -o dory.tar.gz https://github.com/shan18/llama.cpp/archive/98738892f86939ae07284cf42bee617f5e3fa748.tar.gz
+          rm -rf llama_cpp_python-0.3.38/vendor/llama.cpp
+          mkdir -p llama_cpp_python-0.3.38/vendor/llama.cpp
+          tar xzf dory.tar.gz --strip-components=1 -C llama_cpp_python-0.3.38/vendor/llama.cpp
+          test -f llama_cpp_python-0.3.38/vendor/llama.cpp/src/models/dory2.cpp
           cat > patch_llama.py <<'PY'
           import pathlib
           import sys
@@ -59,6 +61,28 @@ jobs:
           assert text.count(marker) == 1, "preload target missing"
           path.write_text(text.replace(marker, preload + marker))
           print("patched", path)
+
+          # match the C structs of the Dory 2.0 branch (a mismatch crashes at load time)
+          path = root / "llama_cpp" / "llama_cpp.py"
+          text = path.read_text()
+          def add_after(cls, field, new):
+              global text
+              start = text.index("class %s(ctypes.Structure):" % cls)
+              fields = text.index("_fields_", start)
+              at = text.index('("%s",' % field, fields)
+              at = text.index("\n", at) + 1
+              text = text[:at] + "".join('        ("%s", %s),\n' % f for f in new) + text[at:]
+          add_after("llama_context_params", "type_v", [("type_act", "ctypes.c_int")])
+          add_after("llama_context_params", "moe_cache_cpu_share",
+                    [("moe_cache_host_size", "ctypes.c_size_t"), ("kv_offload_dir", "ctypes.c_char_p")])
+          add_after("llama_model_quantize_params", "max_buf_size",
+                    [("activations", "ctypes.c_void_p"), ("statistics", "ctypes.c_void_p"),
+                     ("stats_schema", "ctypes.c_void_p"), ("target_bpw", "ctypes.c_float"),
+                     ("target_size", "ctypes.c_int64"), ("state_file", "ctypes.c_char_p"),
+                     ("target_exclude", "ctypes.c_void_p"), ("abort_callback", "ctypes.c_void_p"),
+                     ("abort_callback_data", "ctypes.c_void_p"), ("dkl_probes", "ctypes.c_void_p")])
+          path.write_text(text)
+          print("patched", path)
           PY
           python patch_llama.py llama_cpp_python-0.3.38
 
@@ -73,7 +97,7 @@ jobs:
             -DSKBUILD_PLATLIB_DIR="$PWD/_stage" \
             -DCMAKE_INSTALL_PREFIX="$PWD/_prefix" \
             -DCMAKE_PLATFORM_NO_VERSIONED_SONAME=ON \
-            -DLLAVA_BUILD=${{ inputs.multimodal && 'ON' || 'OFF' }} \
+            -DLLAVA_BUILD=OFF \
             -DLLAMA_OPENSSL=OFF -DGGML_OPENMP=OFF -DGGML_NATIVE=OFF \
             -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-z,max-page-size=16384"
           cmake --build build -j"$(nproc)"
@@ -118,5 +142,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "llama-${{ github.run_number }}-${{ github.run_attempt }}" wheelhouse/*.whl \
-            --repo "${{ github.repository }}" --title "llama-cpp-python 0.3.38 for Pydroid3" \
-            --notes "Android arm64 (${{ inputs.arch }}), any Python 3" --latest=false
+            --repo "${{ github.repository }}" --title "llama-cpp-python 0.3.38 + Dory 2.0 for Pydroid3" \
+            --notes "Android arm64 (${{ inputs.arch }}), any Python 3. llama.cpp from shan18/llama.cpp@9873889 (Dory 2.0)" --latest=false
